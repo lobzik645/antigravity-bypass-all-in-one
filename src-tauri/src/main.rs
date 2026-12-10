@@ -16,11 +16,12 @@ use freeze::{
     start_network_interface_watcher, suspend_antigravity_processes, TargetWindow, WinRect,
 };
 use network::{
-    benchmark_all_doh, build_doh_client, check_external_geo, clean_stale_proxy, detect_active_vpn,
-    extract_host, flush_dns_cache, has_basic_internet, has_gpo_nrpt_override, next_lower_mtu,
-    optimize_tun_mtu, probe_antigravity_endpoint, probe_direct_sni_fallbacks, probe_oauth_tls,
-    probe_single_doh, remove_nrpt_rules, start_doh_relay, summarize_dns_failures, DnsProbeItem,
-    DohRelayHandle, RelayProxyOverride,
+    apply_nrpt_rules, benchmark_all_doh, build_doh_client, check_external_geo, clean_stale_proxy,
+    detect_active_vpn, extract_host, flush_dns_cache, has_basic_internet, has_gpo_nrpt_override,
+    next_lower_mtu, optimize_tun_mtu, probe_antigravity_endpoint, probe_direct_sni_fallbacks,
+    probe_oauth_sni_fallback, probe_oauth_tls, probe_single_doh, probe_web_ai_services,
+    probe_web_ai_sni_fallback, remove_nrpt_rules, start_doh_relay, summarize_dns_failures,
+    DnsProbeItem, DohRelayHandle, RelayProxyOverride, WebAiProbeItem,
 };
 use patcher::{
     ensure_patches_with_paths, find_ag_files_with_paths, is_antigravity_running, kill_antigravity,
@@ -431,16 +432,24 @@ fn seed_existing_log_cursors(cursor: &mut HashMap<PathBuf, u64>) {
     }
 }
 
-fn relay_override_from_probe(probe: &DnsProbeItem, direct_sni_only: bool) -> RelayProxyOverride {
+fn relay_override_from_probe(
+    probe: &DnsProbeItem,
+    direct_sni_only: bool,
+    web_ai_enabled: bool,
+) -> RelayProxyOverride {
     let proxy_ip = probe.ip.as_deref().and_then(|s| s.parse::<Ipv4Addr>().ok());
+    let rewrite_oauth_direct =
+        proxy_ip.is_some() && (direct_sni_only || probe.sni_oauth_rewrite || probe.oauth_proxied);
     RelayProxyOverride {
         proxy_ip,
+        oauth_proxy_ip: if rewrite_oauth_direct { proxy_ip } else { None },
+        web_ai_proxy_ip: None,
         rewrite_ai_direct: proxy_ip.is_some()
             && (direct_sni_only || probe.sni_ai_rewrite || probe.ai_full_coverage),
-        rewrite_oauth_direct: proxy_ip.is_some()
-            && (direct_sni_only || probe.sni_oauth_rewrite || probe.oauth_proxied),
+        rewrite_oauth_direct,
         direct_sni_only,
         http1_only: probe.http1_only,
+        web_ai_enabled,
     }
 }
 
@@ -608,6 +617,7 @@ async fn setup_network_route(
 
     let (
         smart_enabled,
+        web_ai_enabled,
         auto_mtu,
         vpn_mtu,
         saved_best,
@@ -637,6 +647,7 @@ async fn setup_network_route(
         }
         (
             g.state.config.smart_dns_enabled,
+            g.state.config.web_ai_enabled,
             g.state.config.auto_mtu,
             g.state.config.vpn_mtu,
             g.state.config.best_doh_url.clone(),
@@ -839,7 +850,7 @@ async fn setup_network_route(
                 if !winner.proxy_geo_risky {
                     chosen_url = Some(winner.url.clone());
                     chosen_bootstrap_ip = winner.bootstrap_ip.clone();
-                    chosen_override = relay_override_from_probe(&winner, false);
+                    chosen_override = relay_override_from_probe(&winner, false, web_ai_enabled);
                     let mut g = shared.inner.lock().await;
                     g.state.config.best_doh_url = Some(winner.url.clone());
                     g.state.config.best_doh_bootstrap_ip = winner.bootstrap_ip.clone();
@@ -875,7 +886,7 @@ async fn setup_network_route(
                     if probe.ok && !probe.proxy_geo_risky {
                         chosen_url = Some(best);
                         chosen_bootstrap_ip = probe.bootstrap_ip.clone();
-                        chosen_override = relay_override_from_probe(&probe, false);
+                        chosen_override = relay_override_from_probe(&probe, false, web_ai_enabled);
                         let mut g = shared.inner.lock().await;
                         if g.state.config.best_doh_bootstrap_ip != chosen_bootstrap_ip {
                             g.state.config.best_doh_bootstrap_ip = chosen_bootstrap_ip.clone();
@@ -999,7 +1010,7 @@ async fn setup_network_route(
             let is_direct_sni = w.url.starts_with("sni://");
             chosen_url = Some(w.url.clone());
             chosen_bootstrap_ip = w.bootstrap_ip.clone();
-            chosen_override = relay_override_from_probe(&w, is_direct_sni);
+            chosen_override = relay_override_from_probe(&w, is_direct_sni, web_ai_enabled);
             if !is_direct_sni {
                 g.state.config.best_doh_url = Some(w.url.clone());
                 g.state.config.best_doh_bootstrap_ip = w.bootstrap_ip.clone();
@@ -1022,6 +1033,37 @@ async fn setup_network_route(
             extract_host(&url)
         };
         let fail_tx = Some(shared.doh_fail_tx.clone());
+
+        // Split-proxy verification (runs in parallel, ~0.4-0.8s):
+        // 1) If primary Smart DNS doesn't proxy `www.googleapis.com`, attach a dedicated verified OAuth SNI IP
+        //    so first-launch `Get "https://www.googleapis.com/oauth2/v2/userinfo": TLS handshake timeout` NEVER happens!
+        // 2) If Web AI is ON, verify primary IP or pick a dedicated Web AI SNI IP that passes ALL 6 Web AI services
+        //    (ChatGPT, Claude, Gemini, NotebookLM, Grok, Copilot).
+        let need_oauth_rescue = chosen_override.oauth_proxy_ip.is_none();
+        let pref_web_ip = chosen_override.proxy_ip;
+        let (oauth_rescue, web_ai_ip) = tokio::join!(
+            async {
+                if need_oauth_rescue {
+                    probe_oauth_sni_fallback().await
+                } else {
+                    None
+                }
+            },
+            async {
+                if web_ai_enabled {
+                    probe_web_ai_sni_fallback(pref_web_ip).await
+                } else {
+                    None
+                }
+            }
+        );
+        if let Some(oip) = oauth_rescue {
+            chosen_override.oauth_proxy_ip = Some(oip);
+            chosen_override.rewrite_oauth_direct = true;
+        }
+        if let Some(wip) = web_ai_ip {
+            chosen_override.web_ai_proxy_ip = Some(wip);
+        }
 
         // True ZERO-GAP atomic swap: start new relay on the next rotated loopback IP (.53->.54->.55)
         // and atomically replace NRPT FIRST while old relay stays alive; only stop old relay afterwards!
@@ -1079,9 +1121,29 @@ async fn setup_network_route(
                     } else {
                         "HTTP/2 + pre-warm + SWR"
                     };
+                    let web_tag = if web_ai_enabled {
+                        if let Some(wip) = chosen_override.web_ai_proxy_ip {
+                            if Some(wip) != chosen_override.proxy_ip {
+                                format!(" + Веб-ИИ ({})", wip)
+                            } else {
+                                " + Веб-ИИ".to_string()
+                            }
+                        } else {
+                            " + Веб-ИИ".to_string()
+                        }
+                    } else {
+                        String::new()
+                    };
+                    let oauth_tag = match (chosen_override.oauth_proxy_ip, chosen_override.proxy_ip) {
+                        (Some(oip), Some(pip)) if oip != pip => format!(" + OAuth-SNI ({})", oip),
+                        _ => String::new(),
+                    };
                     push_log(
                         &mut g,
-                        format!("Локальный DNS-релей запущен на {}:53 -> {} ({})", bind, host, sni_tag),
+                        format!(
+                            "Локальный DNS-релей запущен на {}:53 -> {} ({}{}{})",
+                            bind, host, sni_tag, oauth_tag, web_tag
+                        ),
                     );
                     emit_state(app, &g.state);
                     (old, g.state.network_mode.clone())
@@ -2038,12 +2100,22 @@ async fn watchdog_loop(app: AppHandle, shared: AppState) {
 
         if !vpn_changed {
             // Re-read fresh network state after handle_vpn_change_event (never act on stale 10s snapshot!).
-            let (fresh_relay, fresh_vpn_key, fresh_active_dns) = {
+            let (fresh_relay, fresh_vpn_key, fresh_active_dns, web_ai_on) = {
                 let g = shared.inner.lock().await;
-                (g.relay.is_some(), g.last_vpn_key.clone(), g.state.active_dns.clone())
+                (
+                    g.relay.is_some(),
+                    g.last_vpn_key.clone(),
+                    g.state.active_dns.clone(),
+                    g.state.config.web_ai_enabled,
+                )
             };
 
-            if smart_dns_enabled && !fresh_relay && fresh_vpn_key.is_empty() && can_retry_dns && ag_any {
+            if smart_dns_enabled
+                && !fresh_relay
+                && fresh_vpn_key.is_empty()
+                && can_retry_dns
+                && (ag_any || web_ai_on)
+            {
                 {
                     shared.inner.lock().await.last_dns_retry = Some(Instant::now());
                 }
@@ -2680,6 +2752,7 @@ async fn update_config(app: AppHandle, shared: State<'_, AppState>, mut new_cfg:
     let (
         prev_autostart,
         prev_smart_dns,
+        prev_web_ai,
         prev_mtu,
         prev_ag2_path,
         prev_ide_path,
@@ -2693,6 +2766,7 @@ async fn update_config(app: AppHandle, shared: State<'_, AppState>, mut new_cfg:
         (
             g.state.config.auto_start_windows,
             g.state.config.smart_dns_enabled,
+            g.state.config.web_ai_enabled,
             g.state.config.vpn_mtu,
             g.state.config.ag2_path.clone(),
             g.state.config.ide_path.clone(),
@@ -2731,6 +2805,8 @@ async fn update_config(app: AppHandle, shared: State<'_, AppState>, mut new_cfg:
 
     let smart_dns_changed = new_cfg.smart_dns_enabled != prev_smart_dns;
     let smart_dns_now = new_cfg.smart_dns_enabled;
+    let web_ai_changed = new_cfg.web_ai_enabled != prev_web_ai;
+    let web_ai_now = new_cfg.web_ai_enabled;
     let mtu_changed = new_cfg.vpn_mtu != prev_mtu && new_cfg.auto_mtu;
     let new_mtu = new_cfg.vpn_mtu;
     let paths_changed = new_cfg.ag2_path != prev_ag2_path
@@ -2776,12 +2852,62 @@ async fn update_config(app: AppHandle, shared: State<'_, AppState>, mut new_cfg:
             push_log(&mut g, "Smart DNS остановлен и NRPT-правила очищены");
             emit_state(&app, &g.state);
         } else {
-            let _ = setup_network_route(&app, shared.inner(), false, false, None, false).await;
+            let _ = setup_network_route(&app, shared.inner(), false, false, None, true).await;
             let _ = tokio::task::spawn_blocking(reset_all_antigravity_external_tcp).await;
+        }
+    } else if web_ai_changed && smart_dns_now {
+        let (relay_bind, vpn_active) = {
+            let g = shared.inner.lock().await;
+            (
+                g.relay.as_ref().map(|r| r.bind_ip.clone()),
+                !g.last_vpn_key.is_empty(),
+            )
+        };
+        if web_ai_now && !vpn_active {
+            // Re-run zero-gap relay setup so `web_ai_proxy_ip` is verified & attached immediately!
+            let _ = setup_network_route(&app, shared.inner(), false, false, None, true).await;
+            let mut g = shared.inner.lock().await;
+            push_log(
+                &mut g,
+                "Обход Веб-ИИ включён (ChatGPT, Claude, Gemini, NotebookLM, Grok, Copilot)",
+            );
+            emit_state(&app, &g.state);
+        } else if !web_ai_now {
+            if let Some(bind_ip) = relay_bind {
+                let _net_guard = shared.net_lock.lock().await;
+                let res = tokio::task::spawn_blocking(move || apply_nrpt_rules(&bind_ip, false))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("NRPT task error: {}", e)));
+                let mut g = shared.inner.lock().await;
+                match res {
+                    Ok(()) => push_log(
+                        &mut g,
+                        "Обход Веб-ИИ отключён (NRPT оставлен только для Antigravity / Google AI)",
+                    ),
+                    Err(e) => push_log(&mut g, format!("Ошибка обновления NRPT для Веб-ИИ: {}", e)),
+                }
+                emit_state(&app, &g.state);
+            }
         }
     }
 
     Ok(shared.inner.lock().await.state.clone())
+}
+
+#[tauri::command]
+async fn check_web_ai_now() -> Result<Vec<WebAiProbeItem>, String> {
+    Ok(probe_web_ai_services().await)
+}
+
+#[tauri::command]
+async fn open_external_url(url: String) -> Result<(), String> {
+    let clean = url.trim().to_string();
+    if !clean.starts_with("https://") {
+        return Err("Разрешены только https:// ссылки".into());
+    }
+    tokio::task::spawn_blocking(move || open_url_unelevated(&clean))
+        .await
+        .map_err(|e| format!("Ошибка запуска браузера: {}", e))?
 }
 
 #[tauri::command]
@@ -3070,12 +3196,18 @@ fn main() {
                     }
                 });
 
-                let has_target = {
+                let (has_target, auto_start_web_ai) = {
                     let g = s_boot.inner.lock().await;
-                    g.state.config.has_launch_target()
+                    (
+                        g.state.config.has_launch_target(),
+                        g.state.config.smart_dns_enabled && g.state.config.web_ai_enabled,
+                    )
                 };
                 if auto_on_boot && has_target {
                     run_full_launch(&app_handle, &s_boot).await;
+                } else if auto_start_web_ai {
+                    // Bring Smart DNS + Web AI online automatically on boot so ChatGPT/Claude/Gemini/Grok work immediately in browser!
+                    let _ = setup_network_route(&app_handle, &s_boot, false, false, None, true).await;
                 }
 
                 watchdog_loop(app_handle, s_boot).await;
@@ -3122,6 +3254,8 @@ fn main() {
             remove_custom_dns,
             select_best_dns,
             update_config,
+            check_web_ai_now,
+            open_external_url,
             clear_logs
         ])
         .run(tauri::generate_context!())

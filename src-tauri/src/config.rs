@@ -48,6 +48,8 @@ fn default_mtu() -> u32 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub smart_dns_enabled: bool,
+    #[serde(default = "default_true")]
+    pub web_ai_enabled: bool,
     pub best_doh_url: Option<String>,
     #[serde(default)]
     pub best_doh_bootstrap_ip: Option<String>,
@@ -87,6 +89,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             smart_dns_enabled: true,
+            web_ai_enabled: true,
             best_doh_url: None,
             best_doh_bootstrap_ip: None,
             cached_sni_proxy_ips: Vec::new(),
