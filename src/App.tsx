@@ -36,11 +36,12 @@ import {
 } from "./components/Icons";
 import "./App.css";
 
-type Page = "overview" | "antigravity" | "dns" | "patches" | "settings" | "logs";
+type Page = "overview" | "antigravity" | "webai" | "dns" | "patches" | "settings" | "logs";
 type EditionKey = "ag2" | "ide" | "cli";
 
 interface AppConfig {
   smart_dns_enabled: boolean;
+  web_ai_enabled: boolean;
   best_doh_url: string | null;
   best_doh_bootstrap_ip: string | null;
   cached_sni_proxy_ips?: string[];
@@ -80,6 +81,25 @@ interface DnsProbeItem {
   reason: string;
   proxy_country?: string | null;
 }
+
+interface WebAiProbeItem {
+  id: string;
+  name: string;
+  host: string;
+  url: string;
+  ok: boolean;
+  latency_ms: number | null;
+  detail: string;
+}
+
+const WEB_AI_SERVICES: { id: string; name: string; host: string; url: string; note: string }[] = [
+  { id: "chatgpt", name: "ChatGPT", host: "chatgpt.com", url: "https://chatgpt.com/", note: "OpenAI · Sora" },
+  { id: "claude", name: "Claude", host: "claude.ai", url: "https://claude.ai/", note: "Anthropic" },
+  { id: "gemini", name: "Gemini", host: "gemini.google.com", url: "https://gemini.google.com/", note: "AI Studio" },
+  { id: "notebooklm", name: "NotebookLM", host: "notebooklm.google.com", url: "https://notebooklm.google.com/", note: "Google Labs" },
+  { id: "grok", name: "Grok", host: "grok.com", url: "https://grok.com/", note: "xAI" },
+  { id: "copilot", name: "Copilot", host: "copilot.microsoft.com", url: "https://copilot.microsoft.com/", note: "Microsoft" },
+];
 
 interface UpdateInfo {
   version: string;
@@ -122,6 +142,7 @@ const isTauriEnv = () => typeof window !== "undefined" && "__TAURI_INTERNALS__" 
 const NAV_ITEMS: { id: Page; label: string; Icon: typeof IconHome }[] = [
   { id: "overview", label: "Обзор", Icon: IconHome },
   { id: "antigravity", label: "Antigravity", Icon: AntigravityLogo },
+  { id: "webai", label: "Веб-ИИ", Icon: IconSparkles },
   { id: "dns", label: "Smart DNS", Icon: IconGlobe },
   { id: "patches", label: "Патчи", Icon: IconShield },
   { id: "settings", label: "Настройки", Icon: IconSliders },
@@ -130,6 +151,7 @@ const NAV_ITEMS: { id: Page; label: string; Icon: typeof IconHome }[] = [
 
 const emptyConfig: AppConfig = {
   smart_dns_enabled: true,
+  web_ai_enabled: true,
   best_doh_url: null,
   best_doh_bootstrap_ip: null,
   custom_doh_urls: [],
@@ -219,7 +241,7 @@ function Toggle({ checked, onChange }: { checked: boolean; onChange: (next: bool
 function App() {
   const [page, setPage] = useState<Page>("overview");
   const [state, setState] = useState<UiState>({
-    app_version: "6.0.0",
+    app_version: "6.1.0",
     update_available: null,
     updating_app: false,
     running_task: false,
@@ -254,6 +276,8 @@ function App() {
   const [dnsError, setDnsError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [probingDns, setProbingDns] = useState(false);
+  const [probingWebAi, setProbingWebAi] = useState(false);
+  const [webAiResults, setWebAiResults] = useState<Record<string, WebAiProbeItem>>({});
   const [updatingNow, setUpdatingNow] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [repairingDns, setRepairingDns] = useState(false);
@@ -596,6 +620,35 @@ function App() {
     }
   };
 
+  const checkWebAi = async () => {
+    if (probingWebAi || !isTauriEnv()) return;
+    setProbingWebAi(true);
+    try {
+      const list = await invoke<WebAiProbeItem[]>("check_web_ai_now");
+      const next: Record<string, WebAiProbeItem> = {};
+      for (const item of list) {
+        next[item.id] = item;
+      }
+      setWebAiResults(next);
+    } catch (e) {
+      showError(e);
+    } finally {
+      setProbingWebAi(false);
+    }
+  };
+
+  const openExternal = async (url: string) => {
+    if (!isTauriEnv()) {
+      window.open(url, "_blank", "noopener");
+      return;
+    }
+    try {
+      await invoke("open_external_url", { url });
+    } catch (e) {
+      showError(e);
+    }
+  };
+
   const activeNavIdx = NAV_ITEMS.findIndex((i) => i.id === page);
   const busyNow = state.running_task || launchPending;
 
@@ -736,6 +789,12 @@ function App() {
                   <Icon size={14} />
                   <span className="navLabel">{label}</span>
                   {id === "antigravity" && !hasLaunchTarget && <span className="dot warn" title="Выберите редакцию Antigravity" />}
+                  {id === "webai" &&
+                    state.config.web_ai_enabled &&
+                    (state.network_mode.startsWith("VPN") ||
+                      (state.config.smart_dns_enabled && !hasNetError && Boolean(state.active_dns))) && (
+                      <span className="dot ok" title="Обход Веб-ИИ активен" />
+                    )}
                   {id === "dns" && hasNetError && <span className="dot err" title={state.last_dns_error ?? state.network_mode} />}
                   {id === "logs" && state.logs.length > 0 && <span className="navCount">{state.logs.length}</span>}
                 </button>
@@ -889,6 +948,29 @@ function App() {
                     {state.network_mode}
                   </span>
                 </div>
+                {state.config.web_ai_enabled && (
+                  <div className="kvRow">
+                    <span className="kvKey">Веб-ИИ</span>
+                    <span
+                      className={`kvVal ${
+                        state.network_mode.startsWith("VPN")
+                          ? "ok"
+                          : state.config.smart_dns_enabled && !hasNetError && state.active_dns
+                          ? "ok"
+                          : "muted"
+                      }`}
+                      title="ChatGPT, Claude, Gemini, NotebookLM, Grok, Copilot — при проблемах отключите Secure DNS (DoH) в браузере"
+                    >
+                      {state.network_mode.startsWith("VPN")
+                        ? "Через VPN"
+                        : !state.config.smart_dns_enabled
+                        ? "Smart DNS откл."
+                        : state.active_dns
+                        ? "ChatGPT · Claude · Gemini · Grok+"
+                        : "Ожидание DNS"}
+                    </span>
+                  </div>
+                )}
                 <div className="kvRow">
                   <span className="kvKey">Система</span>
                   <span
@@ -1027,6 +1109,108 @@ function App() {
                     </button>
                   </>
                 )}
+              </div>
+            </div>
+          )}
+
+          {page === "webai" && (
+            <div className="view" key="webai">
+              <div className="viewHeader">
+                <span className="viewTitle">Веб-ИИ</span>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btnSecondary"
+                    style={{ height: 24, padding: "0 9px", fontSize: 11 }}
+                    onClick={checkWebAi}
+                    disabled={probingWebAi}
+                    title="Проверить реальный HTTPS-доступ ко всем 6 Веб-ИИ прямо сейчас"
+                  >
+                    <IconRadar size={12} className={probingWebAi ? "spin" : ""} />
+                    <span>{probingWebAi ? "Тест..." : "Проверить"}</span>
+                  </button>
+                  <Toggle
+                    checked={state.config.web_ai_enabled}
+                    onChange={(v) => patchConfig({ web_ai_enabled: v })}
+                  />
+                </div>
+              </div>
+
+              {state.config.web_ai_enabled && !state.config.smart_dns_enabled && !state.network_mode.startsWith("VPN") && (
+                <div className="webAiNotice">
+                  <span>Для работы Веб-ИИ без VPN нужен Smart DNS</span>
+                  <button
+                    type="button"
+                    className="btnSecondary"
+                    style={{ height: 22, padding: "0 8px", fontSize: 10.5 }}
+                    onClick={() => patchConfig({ smart_dns_enabled: true })}
+                  >
+                    Включить
+                  </button>
+                </div>
+              )}
+
+              <div className="scrollArea webAiScroll">
+                <div className="webAiList">
+                  {WEB_AI_SERVICES.map((svc) => {
+                    const probe = webAiResults[svc.id];
+                    const routeReady =
+                      state.network_mode.startsWith("VPN") ||
+                      (state.config.web_ai_enabled && state.config.smart_dns_enabled && !hasNetError && Boolean(state.active_dns));
+                    const dotTone = probe
+                      ? probe.ok
+                        ? "ok"
+                        : "err"
+                      : routeReady
+                      ? "ok"
+                      : "";
+                    return (
+                      <div
+                        key={svc.id}
+                        className={`webAiRow ${state.config.web_ai_enabled ? "enabled" : ""}`}
+                        onClick={() => openExternal(svc.url)}
+                        title={`Открыть ${svc.url} в браузере${probe ? ` · ${probe.detail}` : ""}`}
+                      >
+                        <div className="webAiRowLeft">
+                          <span className={`dot ${dotTone}`} />
+                          <span className="webAiName">{svc.name}</span>
+                          <span className="webAiHost">{svc.host}</span>
+                        </div>
+                        <div className="webAiRowRight">
+                          {probe ? (
+                            probe.ok && probe.latency_ms !== null ? (
+                              <span className="webAiStat ok">{probe.latency_ms} мс</span>
+                            ) : (
+                              <span className="webAiStat err" title={probe.detail}>
+                                {probe.detail}
+                              </span>
+                            )
+                          ) : (
+                            <span className={`webAiStat ${routeReady ? "ok" : "muted"}`}>
+                              {state.network_mode.startsWith("VPN")
+                                ? "VPN"
+                                : !state.config.web_ai_enabled
+                                ? "Выкл"
+                                : routeReady
+                                ? svc.note
+                                : "Ожидание"}
+                            </span>
+                          )}
+                          <IconArrowRight size={11} className="webAiArrow" />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="agFooter">
+                <span
+                  className="webAiHint"
+                  title="Если сайт не открывается в Chrome, Edge или Яндекс.Браузере — отключите «Безопасный DNS (DoH)» в настройках браузера, чтобы он использовал системный DNS Windows."
+                >
+                  Если сайт не открывается — отключите «Безопасный DNS (DoH)» в браузере
+                </span>
               </div>
             </div>
           )}

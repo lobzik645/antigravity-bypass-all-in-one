@@ -754,11 +754,125 @@ button {
 .agHint.warn { color: var(--warn); }
 .agHint.ok { color: var(--ok); }
 
+/* ================= WEB AI TAB ================= */
+
+.webAiNotice {
+  flex-shrink: 0;
+  margin-top: 9px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  background: rgba(251, 191, 36, 0.08);
+  border: 1px solid rgba(251, 191, 36, 0.24);
+  color: var(--warn);
+  font-size: 11px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.webAiScroll {
+  padding-top: 10px;
+}
+
+.webAiList {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.webAiRow {
+  height: 40px;
+  padding: 0 11px;
+  border-radius: 6px;
+  background: var(--bg-side);
+  border: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.webAiRow.enabled {
+  border-color: var(--border);
+}
+
+.webAiRow:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-hi);
+}
+
+.webAiRowLeft {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.webAiRowLeft > .dot {
+  align-self: center;
+}
+
+.webAiName {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.webAiHost {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.webAiRowRight {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  max-width: 48%;
+}
+
+.webAiStat {
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.webAiStat.ok { color: var(--ok); }
+.webAiStat.err { color: var(--err); }
+.webAiStat.muted { color: var(--text-muted); }
+
+.webAiArrow {
+  color: var(--text-muted);
+  flex-shrink: 0;
+  transition: transform 0.14s ease, color 0.14s ease;
+}
+
+.webAiRow:hover .webAiArrow {
+  color: var(--text);
+  transform: translateX(2px);
+}
+
+.webAiHint {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* ================= SMART DNS ================= */
 
 .dnsControls {
   flex-shrink: 0;
-  padding: 10px 0;
+  padding: 9px 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
