@@ -17,15 +17,6 @@ const base = (size = 15, strokeWidth = 1.65): SVGProps<SVGSVGElement> => ({
   "aria-hidden": true,
 });
 
-export function IconSearch({ size = 16, strokeWidth = 1.8, ...props }: IconProps) {
-  return (
-    <svg {...base(size, strokeWidth)} {...props}>
-      <circle cx="11" cy="11" r="7.5" />
-      <path d="M20.5 20.5l-4.2-4.2" />
-    </svg>
-  );
-}
-
 export function BrandLogo({ size = 16, ...props }: IconProps) {
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" {...props}>
@@ -112,16 +103,6 @@ export function IconSpinner({ size = 14, strokeWidth = 2.1, ...props }: IconProp
   return (
     <svg {...base(size, strokeWidth)} {...props}>
       <path d="M12 3a9 9 0 1 0 9 9" />
-    </svg>
-  );
-}
-
-export function IconCpu({ size = 14, strokeWidth = 1.7, ...props }: IconProps) {
-  return (
-    <svg {...base(size, strokeWidth)} {...props}>
-      <rect x="6" y="6" width="12" height="12" rx="2" />
-      <rect x="9.5" y="9.5" width="5" height="5" rx="0.8" />
-      <path d="M9 2.5V6M15 2.5V6M9 18v3.5M15 18v3.5M2.5 9H6M2.5 15H6M18 9h3.5M18 15h3.5" />
     </svg>
   );
 }
@@ -217,25 +198,6 @@ export function IconPower({ size = 14, strokeWidth = 1.7, ...props }: IconProps)
   );
 }
 
-export function IconLayers({ size = 14, strokeWidth = 1.7, ...props }: IconProps) {
-  return (
-    <svg {...base(size, strokeWidth)} {...props}>
-      <path d="M12 3l9 4.8-9 4.8-9-4.8L12 3z" />
-      <path d="M3 12.6l9 4.8 9-4.8M3 17l9 4.8 9-4.8" />
-    </svg>
-  );
-}
-
-export function IconClean({ size = 14, strokeWidth = 1.7, ...props }: IconProps) {
-  return (
-    <svg {...base(size, strokeWidth)} {...props}>
-      <path d="M3 17.5l6.5-6.5" />
-      <path d="M14.5 3.5l6 6-8.5 8.5a2.8 2.8 0 0 1-4 0L5.5 15.5a2.8 2.8 0 0 1 0-4l9-8z" />
-      <path d="M11 7l6 6" />
-    </svg>
-  );
-}
-
 export function IconTray({ size = 14, strokeWidth = 1.7, ...props }: IconProps) {
   return (
     <svg {...base(size, strokeWidth)} {...props}>
@@ -251,18 +213,6 @@ export function IconGauge({ size = 14, strokeWidth = 1.7, ...props }: IconProps)
       <path d="M4.5 17.5a9 9 0 1 1 15 0" />
       <path d="M12 13l4-4" />
       <circle cx="12" cy="13" r="1.4" fill="currentColor" stroke="none" />
-    </svg>
-  );
-}
-
-export function IconPalette({ size = 14, strokeWidth = 1.7, ...props }: IconProps) {
-  return (
-    <svg {...base(size, strokeWidth)} {...props}>
-      <circle cx="12" cy="12" r="9" />
-      <circle cx="9.5" cy="9.5" r="1.1" fill="currentColor" stroke="none" />
-      <circle cx="14.5" cy="9.5" r="1.1" fill="currentColor" stroke="none" />
-      <circle cx="9.5" cy="14.5" r="1.1" fill="currentColor" stroke="none" />
-      <circle cx="14.5" cy="14.5" r="1.1" fill="currentColor" stroke="none" />
     </svg>
   );
 }

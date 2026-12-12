@@ -614,6 +614,34 @@ button {
   text-overflow: ellipsis;
 }
 
+.retryHint {
+  margin-top: auto;
+  padding: 5px 9px;
+  border-radius: 6px;
+  background: rgba(74, 222, 128, 0.09);
+  border: 1px solid rgba(74, 222, 128, 0.3);
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ok);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  animation: fadeIn 0.16s var(--ease) both;
+}
+
+.retryHint > svg {
+  flex-shrink: 0;
+}
+
+.retryHint > span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .dnsErrLink {
   margin-top: auto;
   padding-top: 10px;

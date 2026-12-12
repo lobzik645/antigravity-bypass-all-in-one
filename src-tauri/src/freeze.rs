@@ -1,3 +1,5 @@
+use crate::patcher::{is_ag_backend_proc, is_ag_gui_proc};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Mutex as StdMutex, OnceLock};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
@@ -46,11 +48,11 @@ pub struct WinRect {
 
 impl WinRect {
     pub fn width(&self) -> i32 {
-        (self.right - self.left).max(0)
+        self.right.saturating_sub(self.left).max(0)
     }
 
     pub fn height(&self) -> i32 {
-        (self.bottom - self.top).max(0)
+        self.bottom.saturating_sub(self.top).max(0)
     }
 }
 
@@ -167,54 +169,36 @@ extern "system" {
     fn SetTcpEntry(tcp_row: *mut MibTcpRow) -> u32;
 }
 
-static FROZEN_PIDS: OnceLock<StdMutex<Vec<u32>>> = OnceLock::new();
+static FROZEN_PIDS: OnceLock<StdMutex<HashMap<u32, usize>>> = OnceLock::new();
 static NET_CHANGE_TX: OnceLock<UnboundedSender<()>> = OnceLock::new();
 static NET_NOTIFY_HANDLE: OnceLock<isize> = OnceLock::new();
 static ROUTE_NOTIFY_HANDLE: OnceLock<isize> = OnceLock::new();
 
-fn frozen_registry() -> &'static StdMutex<Vec<u32>> {
-    FROZEN_PIDS.get_or_init(|| StdMutex::new(Vec::new()))
-}
-
-fn is_ag_gui_proc(name_low: &str) -> bool {
-    matches!(
-        name_low,
-        "antigravity.exe" | "antigravity" | "antigravity ide.exe" | "antigravity ide"
-    )
-}
-
-fn is_ag_backend_proc(name_low: &str, exe_path_low: Option<&str>) -> bool {
-    if name_low == "agy.exe" || name_low == "antigravity-cli.exe" {
-        return true;
-    }
-    if name_low.starts_with("language_server") && name_low.ends_with(".exe") {
-        // Strictly verify Antigravity path when available; if exe path is inaccessible, only match exact Antigravity binary names.
-        return match exe_path_low {
-            Some(p) if !p.is_empty() => {
-                p.contains("antigravity") || p.contains(".gemini") || p.contains("\\agy\\")
-            }
-            _ => matches!(name_low, "language_server.exe" | "language_server_windows_x64.exe"),
-        };
-    }
-    false
+fn frozen_registry() -> &'static StdMutex<HashMap<u32, usize>> {
+    FROZEN_PIDS.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
 fn collect_ag_pids_split() -> (Vec<u32>, Vec<u32>) {
+    let self_pid = std::process::id();
     let mut sys = System::new();
     sys.refresh_processes_specifics(
         ProcessesToUpdate::All,
-        ProcessRefreshKind::new().with_exe(UpdateKind::OnlyIfNotSet),
+        ProcessRefreshKind::new().with_exe(UpdateKind::Always),
     );
     let mut ide_pids = Vec::new();
     let mut ls_pids = Vec::new();
     for (pid, proc_) in sys.processes() {
+        let pid_u32 = pid.as_u32();
+        if pid_u32 == self_pid {
+            continue;
+        }
         let name = proc_.name().to_string_lossy().to_lowercase();
         if is_ag_gui_proc(&name) {
-            ide_pids.push(pid.as_u32());
+            ide_pids.push(pid_u32);
         } else {
             let exe_low = proc_.exe().map(|p| p.to_string_lossy().to_lowercase());
             if is_ag_backend_proc(&name, exe_low.as_deref()) {
-                ls_pids.push(pid.as_u32());
+                ls_pids.push(pid_u32);
             }
         }
     }
@@ -241,18 +225,30 @@ pub fn reset_external_tcp_connections(pids: &[u32]) -> usize {
         if rc != ERROR_INSUFFICIENT_BUFFER || size < 4 {
             return 0;
         }
-        let words = ((size as usize) + 256).div_ceil(4);
-        let mut buf: Vec<u32> = vec![0u32; words];
-        let mut alloc_bytes = (buf.len() * 4) as u32;
-        if GetExtendedTcpTable(
-            buf.as_mut_ptr() as *mut c_void,
-            &mut alloc_bytes,
-            0,
-            AF_INET_U32,
-            TCP_TABLE_OWNER_PID_ALL,
-            0,
-        ) != 0
-        {
+        let mut buf: Vec<u32> = Vec::new();
+        let mut fetched = false;
+        for _ in 0..4 {
+            let words = ((size as usize).saturating_add(4096)).div_ceil(4);
+            buf.resize(words, 0u32);
+            let mut alloc_bytes = (buf.len() * 4) as u32;
+            let rc2 = GetExtendedTcpTable(
+                buf.as_mut_ptr() as *mut c_void,
+                &mut alloc_bytes,
+                0,
+                AF_INET_U32,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            );
+            if rc2 == 0 {
+                fetched = true;
+                break;
+            }
+            if rc2 != ERROR_INSUFFICIENT_BUFFER {
+                return 0;
+            }
+            size = alloc_bytes.max(size.saturating_add(4096));
+        }
+        if !fetched || buf.is_empty() {
             return 0;
         }
 
@@ -309,23 +305,45 @@ fn resume_pid(pid: u32) {
     }
 }
 
-fn suspend_pid(pid: u32) -> bool {
+/// Suspends `pid` and returns the open `PROCESS_SUSPEND_RESUME` handle so Windows cannot recycle the PID while frozen.
+fn suspend_pid_keep_handle(pid: u32) -> Option<isize> {
+    if pid == std::process::id() {
+        return None;
+    }
     unsafe {
         let h = OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid);
         if h == 0 {
-            return false;
+            return None;
         }
-        let status = NtSuspendProcess(h);
-        CloseHandle(h);
-        status == 0
+        if NtSuspendProcess(h) == 0 {
+            Some(h)
+        } else {
+            CloseHandle(h);
+            None
+        }
     }
 }
 
-/// Resumes any tracked frozen PIDs AND any running Antigravity processes (idempotent safety net).
+/// Resumes any tracked frozen PIDs AND any running Antigravity processes (panic-safe: never deadlocks on re-entry).
 pub fn resume_all_antigravity_processes() {
-    if let Ok(mut reg) = frozen_registry().lock() {
-        for pid in reg.drain(..) {
-            resume_pid(pid);
+    match frozen_registry().try_lock() {
+        Ok(mut reg) => {
+            for (pid, count) in reg.drain() {
+                for _ in 0..count.max(1) {
+                    resume_pid(pid);
+                }
+            }
+        }
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+            let mut reg = poisoned.into_inner();
+            for (pid, count) in reg.drain() {
+                for _ in 0..count.max(1) {
+                    resume_pid(pid);
+                }
+            }
+        }
+        Err(std::sync::TryLockError::WouldBlock) => {
+            // Avoid self-deadlock if panic occurred while holding FROZEN_PIDS; rely on live scan below.
         }
     }
     let (ide_pids, ls_pids) = collect_ag_pids_split();
@@ -337,29 +355,34 @@ pub fn resume_all_antigravity_processes() {
     }
 }
 
-pub fn install_panic_resume_hook() {
+pub fn install_panic_resume_hook(on_panic_cleanup: fn()) {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        resume_all_antigravity_processes();
+        on_panic_cleanup();
         prev(info);
     }));
 }
 
-/// RAII guard: suspends language_server/agy first and resumes GUI UI processes first for 0ms thaw wake-up.
+struct FrozenProc {
+    pid: u32,
+    handle: isize,
+}
+
+/// RAII guard: holds open handles preventing PID reuse, suspends backend first, and resumes GUI first for 0ms wake-up.
 pub struct FreezeGuard {
-    ide_pids: Vec<u32>,
-    ls_pids: Vec<u32>,
+    ide_procs: Vec<FrozenProc>,
+    ls_procs: Vec<FrozenProc>,
 }
 
 impl FreezeGuard {
     pub fn count(&self) -> usize {
-        self.ide_pids.len() + self.ls_pids.len()
+        self.ide_procs.len() + self.ls_procs.len()
     }
 
     pub fn all_pids(&self) -> Vec<u32> {
-        let mut all = Vec::with_capacity(self.ide_pids.len() + self.ls_pids.len());
-        all.extend_from_slice(&self.ls_pids);
-        all.extend_from_slice(&self.ide_pids);
+        let mut all = Vec::with_capacity(self.ide_procs.len() + self.ls_procs.len());
+        all.extend(self.ls_procs.iter().map(|p| p.pid));
+        all.extend(self.ide_procs.iter().map(|p| p.pid));
         all
     }
 
@@ -368,22 +391,35 @@ impl FreezeGuard {
     }
 
     fn resume_inner(&mut self) {
-        if self.ide_pids.is_empty() && self.ls_pids.is_empty() {
+        if self.ide_procs.is_empty() && self.ls_procs.is_empty() {
             return;
         }
-        let ide_pids = std::mem::take(&mut self.ide_pids);
-        let ls_pids = std::mem::take(&mut self.ls_pids);
+        let ide_procs = std::mem::take(&mut self.ide_procs);
+        let ls_procs = std::mem::take(&mut self.ls_procs);
 
-        // Resume GUI/renderer processes FIRST so the window responds immediately.
-        for &pid in &ide_pids {
-            resume_pid(pid);
+        // Resume GUI/renderer processes FIRST via their pinned handles so the window responds immediately.
+        for p in &ide_procs {
+            unsafe {
+                let _ = NtResumeProcess(p.handle);
+                CloseHandle(p.handle);
+            }
         }
-        for &pid in &ls_pids {
-            resume_pid(pid);
+        for p in &ls_procs {
+            unsafe {
+                let _ = NtResumeProcess(p.handle);
+                CloseHandle(p.handle);
+            }
         }
 
-        if let Ok(mut reg) = frozen_registry().lock() {
-            reg.retain(|p| !ide_pids.contains(p) && !ls_pids.contains(p));
+        let mut reg = frozen_registry().lock().unwrap_or_else(|e| e.into_inner());
+        for p in ide_procs.iter().chain(ls_procs.iter()) {
+            if let Some(c) = reg.get_mut(&p.pid) {
+                if *c <= 1 {
+                    reg.remove(&p.pid);
+                } else {
+                    *c -= 1;
+                }
+            }
         }
     }
 }
@@ -395,28 +431,26 @@ impl Drop for FreezeGuard {
 }
 
 pub fn suspend_antigravity_processes_from(ide_raw: Vec<u32>, ls_raw: Vec<u32>) -> FreezeGuard {
-    let mut ls_pids = Vec::new();
-    let mut ide_pids = Vec::new();
+    let mut ls_procs = Vec::new();
+    let mut ide_procs = Vec::new();
 
-    // Suspend language_server / agy FIRST so no network calls escape during suspension.
+    // Suspend language_server / agy FIRST and record each PID immediately so mid-loop panic never orphans freezes.
     for pid in ls_raw {
-        if suspend_pid(pid) {
-            ls_pids.push(pid);
+        if let Some(handle) = suspend_pid_keep_handle(pid) {
+            let mut reg = frozen_registry().lock().unwrap_or_else(|e| e.into_inner());
+            *reg.entry(pid).or_insert(0) += 1;
+            ls_procs.push(FrozenProc { pid, handle });
         }
     }
     for pid in ide_raw {
-        if suspend_pid(pid) {
-            ide_pids.push(pid);
+        if let Some(handle) = suspend_pid_keep_handle(pid) {
+            let mut reg = frozen_registry().lock().unwrap_or_else(|e| e.into_inner());
+            *reg.entry(pid).or_insert(0) += 1;
+            ide_procs.push(FrozenProc { pid, handle });
         }
     }
 
-    if !ls_pids.is_empty() || !ide_pids.is_empty() {
-        if let Ok(mut reg) = frozen_registry().lock() {
-            reg.extend(ide_pids.iter().copied());
-            reg.extend(ls_pids.iter().copied());
-        }
-    }
-    FreezeGuard { ide_pids, ls_pids }
+    FreezeGuard { ide_procs, ls_procs }
 }
 
 pub fn suspend_antigravity_processes() -> FreezeGuard {
@@ -428,7 +462,13 @@ pub fn suspend_antigravity_processes() -> FreezeGuard {
 pub fn find_window_and_suspend(overlay_hwnd: isize) -> (Option<TargetWindow>, FreezeGuard) {
     let (ide_raw, ls_raw) = collect_ag_pids_split();
     if ide_raw.is_empty() && ls_raw.is_empty() {
-        return (None, FreezeGuard { ide_pids: Vec::new(), ls_pids: Vec::new() });
+        return (
+            None,
+            FreezeGuard {
+                ide_procs: Vec::new(),
+                ls_procs: Vec::new(),
+            },
+        );
     }
     let target = find_antigravity_window_for_pids(&ide_raw, overlay_hwnd);
     let guard = suspend_antigravity_processes_from(ide_raw, ls_raw);
@@ -572,7 +612,7 @@ pub fn apply_acrylic_blur(hwnd: isize) {
         if hmod == 0 {
             return;
         }
-        let proc_ptr = GetProcAddress(hmod, b"SetWindowCompositionAttribute\0".as_ptr());
+        let proc_ptr = GetProcAddress(hmod, c"SetWindowCompositionAttribute".as_ptr().cast());
         if proc_ptr.is_null() {
             return;
         }
@@ -666,7 +706,7 @@ pub fn show_overlay_over(overlay_hwnd: isize, target: &TargetWindow) {
                 0,
                 SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
             );
-            SetWindowPos(
+            let ok = SetWindowPos(
                 overlay_hwnd,
                 target.insert_after,
                 target.rect.left,
@@ -675,6 +715,26 @@ pub fn show_overlay_over(overlay_hwnd: isize, target: &TargetWindow) {
                 target.rect.height(),
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
+            if ok == 0 {
+                SetWindowPos(
+                    overlay_hwnd,
+                    HWND_TOPMOST,
+                    target.rect.left,
+                    target.rect.top,
+                    target.rect.width(),
+                    target.rect.height(),
+                    SWP_NOACTIVATE,
+                );
+                SetWindowPos(
+                    overlay_hwnd,
+                    HWND_NOTOPMOST,
+                    target.rect.left,
+                    target.rect.top,
+                    target.rect.width(),
+                    target.rect.height(),
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
         }
         ShowWindow(overlay_hwnd, SW_SHOWNA);
         let _ = InvalidateRect(overlay_hwnd, std::ptr::null(), 0);
@@ -709,7 +769,9 @@ extern "system" fn ip_interface_changed_cb(
 
 /// Subscribes to instant Windows IP interface AND IPv4 route change notifications (VPN connect/disconnect < 50ms).
 pub fn start_network_interface_watcher(tx: UnboundedSender<()>) {
-    let _ = NET_CHANGE_TX.set(tx);
+    if NET_CHANGE_TX.set(tx).is_err() {
+        return;
+    }
     let mut iface_handle: isize = 0;
     let st1 = unsafe {
         NotifyIpInterfaceChange(

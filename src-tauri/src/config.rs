@@ -1,8 +1,9 @@
+use crate::patcher::atomic_write_file;
+use crate::syswin::system32_exe;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex as StdMutex, OnceLock};
 use std::{fs, path::PathBuf};
 use winreg::{enums::*, RegKey};
@@ -31,7 +32,6 @@ pub const DEFAULT_DOH_PROVIDERS: &[&str] = &[
 ];
 
 static SAVE_LOCK: OnceLock<StdMutex<()>> = OnceLock::new();
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn save_mutex() -> &'static StdMutex<()> {
     SAVE_LOCK.get_or_init(|| StdMutex::new(()))
@@ -196,14 +196,7 @@ impl AppConfig {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
-        fs::write(&tmp, &json).map_err(|e| e.to_string())?;
-        if fs::rename(&tmp, &path).is_err() {
-            fs::write(&path, &json).map_err(|e| e.to_string())?;
-            let _ = fs::remove_file(&tmp);
-        }
-        Ok(())
+        atomic_write_file(&path, json.as_bytes())
     }
 
     pub fn all_doh_urls(&self) -> Vec<String> {
@@ -244,12 +237,7 @@ pub fn save_meta_cache(cache: &HashMap<String, String>) {
         let _ = fs::create_dir_all(parent);
     }
     if let Ok(json) = serde_json::to_string_pretty(cache) {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
-        if fs::write(&tmp, &json).is_ok() && fs::rename(&tmp, &path).is_err() {
-            let _ = fs::write(&path, &json);
-            let _ = fs::remove_file(&tmp);
-        }
+        let _ = atomic_write_file(&path, json.as_bytes());
     }
 }
 
@@ -262,7 +250,7 @@ fn cleanup_legacy_autostart() {
         let _ = key.delete_value(LEGACY_TASK_NAME);
         let _ = key.delete_value(AUTOSTART_TASK_NAME);
     }
-    let _ = Command::new("schtasks")
+    let _ = Command::new(system32_exe("schtasks.exe"))
         .args(["/Delete", "/TN", LEGACY_TASK_NAME, "/F"])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
@@ -272,10 +260,11 @@ fn cleanup_legacy_autostart() {
 pub fn set_windows_autostart(enabled: bool) -> Result<(), String> {
     cleanup_legacy_autostart();
 
+    let schtasks = system32_exe("schtasks.exe");
     if enabled {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let tr = format!("\"{}\" --autostart", exe.display());
-        let out = Command::new("schtasks")
+        let out = Command::new(&schtasks)
             .args([
                 "/Create",
                 "/TN",
@@ -300,7 +289,7 @@ pub fn set_windows_autostart(enabled: bool) -> Result<(), String> {
             ));
         }
     } else {
-        let _ = Command::new("schtasks")
+        let _ = Command::new(&schtasks)
             .args(["/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"])
             .creation_flags(CREATE_NO_WINDOW)
             .output();

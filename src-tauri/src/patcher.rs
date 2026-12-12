@@ -1,14 +1,14 @@
 use crate::config::normalize_cache_key;
+use crate::syswin::{random_hex, system32_exe, windows_exe};
 use chrono::Local;
 use memchr::memmem;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
@@ -100,10 +100,31 @@ fn to_wide_null(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
 }
 
-fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+pub fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(dest) {
+        if meta.file_type().is_symlink() {
+            return Err("Целевой файл является символической ссылкой".into());
+        }
+    }
     let seq = FILE_OP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = PathBuf::from(format!("{}.{}.{}.agtmp", dest.display(), std::process::id(), seq));
-    fs::write(&tmp, bytes).map_err(|e| format!("запись временного файла: {}", e))?;
+    let tmp = PathBuf::from(format!(
+        "{}.{}.{}.{}.agtmp",
+        dest.display(),
+        std::process::id(),
+        seq,
+        random_hex(6)
+    ));
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| format!("создание временного файла: {}", e))?;
+    if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("запись временного файла: {}", e));
+    }
+    drop(f);
 
     let w_tmp = to_wide_null(tmp.as_os_str());
     let w_dest = to_wide_null(dest.as_os_str());
@@ -180,9 +201,25 @@ pub fn ag_ide_default_dir() -> PathBuf {
     PathBuf::from(local).join("Programs").join("Antigravity IDE")
 }
 
+/// Rejects UNC (`\\server\share`), device (`\\.\`, `\\?\`), relative, and control-char paths.
+pub fn is_safe_local_user_path(raw: &str) -> bool {
+    let s = raw.trim().trim_matches('"').trim();
+    if s.is_empty() || s.len() > 512 {
+        return false;
+    }
+    if s.starts_with(r"\\") || s.starts_with("//") || s.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
 fn clean_user_path(raw: Option<&str>) -> Option<PathBuf> {
     let s = raw?.trim().trim_matches('"').trim();
-    if s.is_empty() {
+    if !is_safe_local_user_path(s) {
         None
     } else {
         Some(PathBuf::from(s))
@@ -199,8 +236,8 @@ fn push_unique_path(list: &mut Vec<PathBuf>, path: PathBuf) {
 }
 
 fn is_broad_shared_dir(dir: &Path) -> bool {
-    let low = dir.to_string_lossy().to_lowercase();
-    let trimmed = low.trim_end_matches(['\\', '/']);
+    let low = dir.to_string_lossy().replace('/', "\\").to_lowercase();
+    let trimmed = low.trim_end_matches('\\');
     if trimmed.len() <= 3 {
         return true; // drive root like C:
     }
@@ -210,6 +247,7 @@ fn is_broad_shared_dir(dir: &Path) -> bool {
         "\\documents",
         "\\windows",
         "\\windows\\system32",
+        "\\windows\\syswow64",
         "\\program files",
         "\\program files (x86)",
         "\\appdata\\roaming\\npm",
@@ -219,7 +257,8 @@ fn is_broad_shared_dir(dir: &Path) -> bool {
         return true;
     }
     if let Ok(profile) = std::env::var("USERPROFILE") {
-        if trimmed == profile.to_lowercase().trim_end_matches(['\\', '/']) {
+        let prof_norm = profile.replace('/', "\\").to_lowercase();
+        if trimmed == prof_norm.trim_end_matches('\\') {
             return true;
         }
     }
@@ -266,9 +305,13 @@ fn resolve_exe_in_dir(dir: &Path, expected_names: &[&str], depth: usize) -> Opti
 fn resolve_custom_exe(raw: Option<&str>, expected_names: &[&str]) -> Option<PathBuf> {
     let p = clean_user_path(raw)?;
     if p.is_file() {
-        return Some(p);
+        let name = p.file_name()?.to_str()?.to_lowercase();
+        if expected_names.iter().any(|&e| name == e) {
+            return Some(p);
+        }
+        return None;
     }
-    if p.is_dir() {
+    if p.is_dir() && !is_broad_shared_dir(&p) {
         return resolve_exe_in_dir(&p, expected_names, 0);
     }
     None
@@ -277,7 +320,7 @@ fn resolve_custom_exe(raw: Option<&str>, expected_names: &[&str]) -> Option<Path
 fn candidate_ag2_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let mut push = |p: PathBuf| {
-        if p.is_dir() {
+        if p.is_dir() && !is_broad_shared_dir(&p) {
             push_unique_path(&mut dirs, p);
         }
     };
@@ -330,8 +373,10 @@ fn candidate_ag2_dirs() -> Vec<PathBuf> {
                         if let Ok(uninst) = app_key.get_value::<String, _>("UninstallString") {
                             let clean = uninst.trim().trim_start_matches('"');
                             let exe_part = clean.split('"').next().unwrap_or(clean).trim();
-                            if let Some(parent) = Path::new(exe_part).parent() {
-                                push(parent.to_path_buf());
+                            if !exe_part.to_lowercase().contains("msiexec") {
+                                if let Some(parent) = Path::new(exe_part).parent() {
+                                    push(parent.to_path_buf());
+                                }
                             }
                         }
                         if let Ok(icon) = app_key.get_value::<String, _>("DisplayIcon") {
@@ -352,7 +397,7 @@ fn candidate_ag2_dirs() -> Vec<PathBuf> {
 fn candidate_ide_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let mut push = |p: PathBuf| {
-        if p.is_dir() {
+        if p.is_dir() && !is_broad_shared_dir(&p) {
             push_unique_path(&mut dirs, p);
         }
     };
@@ -578,7 +623,7 @@ pub fn find_ag_files_with_paths(
     }
 }
 
-fn is_gui_process(name_low: &str) -> bool {
+pub fn is_ag_gui_proc(name_low: &str) -> bool {
     matches!(
         name_low,
         "antigravity.exe" | "antigravity" | "antigravity ide.exe" | "antigravity ide"
@@ -589,12 +634,17 @@ fn is_cli_process(name_low: &str) -> bool {
     matches!(name_low, "agy.exe" | "agy" | "antigravity-cli.exe")
 }
 
-fn is_ag_ls_process(name_low: &str, exe_path_low: Option<&str>) -> bool {
+/// Strictly matches Antigravity backend processes (`agy.exe` / `language_server*.exe` under Antigravity/.gemini/agy).
+/// Never falls back to `_ => true` when exe path is missing, preventing accidental kills of Windsurf/Codeium servers.
+pub fn is_ag_backend_proc(name_low: &str, exe_path_low: Option<&str>) -> bool {
+    if is_cli_process(name_low) {
+        return true;
+    }
     if name_low.starts_with("language_server") && name_low.ends_with(".exe") {
-        return match exe_path_low {
-            Some(p) if !p.is_empty() => p.contains("antigravity") || p.contains(".gemini"),
-            _ => true,
-        };
+        return matches!(
+            exe_path_low,
+            Some(p) if !p.is_empty() && (p.contains("antigravity") || p.contains(".gemini") || p.contains("\\agy\\"))
+        );
     }
     false
 }
@@ -611,13 +661,13 @@ pub fn is_antigravity_running() -> (bool, bool, bool) {
     let mut ls = false;
     for p in sys.processes().values() {
         let name = p.name().to_string_lossy().to_lowercase();
-        if is_gui_process(&name) {
+        if is_ag_gui_proc(&name) {
             gui = true;
         } else if is_cli_process(&name) {
             cli = true;
         } else {
             let exe_low = p.exe().map(|e| e.to_string_lossy().to_lowercase());
-            if is_ag_ls_process(&name, exe_low.as_deref()) {
+            if is_ag_backend_proc(&name, exe_low.as_deref()) {
                 ls = true;
             }
         }
@@ -626,21 +676,21 @@ pub fn is_antigravity_running() -> (bool, bool, bool) {
 }
 
 pub fn kill_antigravity() -> usize {
+    let self_pid = std::process::id();
     let mut sys = System::new();
-    let refresh_kind = ProcessRefreshKind::new().with_exe(UpdateKind::OnlyIfNotSet);
+    let refresh_kind = ProcessRefreshKind::new().with_exe(UpdateKind::Always);
     sys.refresh_processes_specifics(ProcessesToUpdate::All, refresh_kind);
 
     let mut killed = 0usize;
     let kill_matching = |sys: &System| -> usize {
         let mut n = 0;
         for p in sys.processes().values() {
+            if p.pid().as_u32() == self_pid {
+                continue;
+            }
             let name = p.name().to_string_lossy().to_lowercase();
             let exe_low = p.exe().map(|e| e.to_string_lossy().to_lowercase());
-            if (is_gui_process(&name)
-                || is_cli_process(&name)
-                || is_ag_ls_process(&name, exe_low.as_deref()))
-                && p.kill()
-            {
+            if (is_ag_gui_proc(&name) || is_ag_backend_proc(&name, exe_low.as_deref())) && p.kill() {
                 n += 1;
             }
         }
@@ -659,7 +709,7 @@ pub fn kill_antigravity() -> usize {
                 let still_alive = sys.processes().values().any(|p| {
                     let n = p.name().to_string_lossy().to_lowercase();
                     let e = p.exe().map(|x| x.to_string_lossy().to_lowercase());
-                    is_gui_process(&n) || is_cli_process(&n) || is_ag_ls_process(&n, e.as_deref())
+                    is_ag_gui_proc(&n) || is_ag_backend_proc(&n, e.as_deref())
                 });
                 if !still_alive {
                     std::thread::sleep(Duration::from_millis(100));
@@ -673,15 +723,29 @@ pub fn kill_antigravity() -> usize {
 
 fn build_clean_env_block() -> Vec<u16> {
     let blocked = ["AG_LS_PROXY", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"];
-    let mut vars: Vec<(String, String)> = std::env::vars()
-        .filter(|(k, _)| !blocked.iter().any(|b| k.eq_ignore_ascii_case(b)))
+    // Use vars_os() so unpaired UTF-16 surrogates never panic, and sort by uppercase UTF-16 as Windows requires.
+    let mut vars: Vec<(Vec<u16>, Vec<u16>, Vec<u16>)> = std::env::vars_os()
+        .filter(|(k, _)| {
+            let ks = k.to_string_lossy();
+            !blocked.iter().any(|b| ks.eq_ignore_ascii_case(b))
+        })
+        .map(|(k, v)| {
+            let sort_key: Vec<u16> = k.to_string_lossy().to_uppercase().encode_utf16().collect();
+            let kw: Vec<u16> = k.encode_wide().collect();
+            let vw: Vec<u16> = v.encode_wide().collect();
+            (sort_key, kw, vw)
+        })
         .collect();
-    vars.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    vars.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut block: Vec<u16> = Vec::new();
-    for (k, v) in vars {
-        let line = format!("{}={}", k, v);
-        block.extend(OsStr::new(&line).encode_wide());
+    for (_, kw, vw) in vars {
+        block.extend_from_slice(&kw);
+        block.push(b'=' as u16);
+        block.extend_from_slice(&vw);
+        block.push(0);
+    }
+    if block.is_empty() {
         block.push(0);
     }
     block.push(0);
@@ -752,13 +816,15 @@ fn spawn_unelevated_cmd(
             &mut si,
             &mut pi,
         );
+        let last_err = if created == 0 {
+            Some(std::io::Error::last_os_error())
+        } else {
+            None
+        };
         CloseHandle(h_primary);
 
-        if created == 0 {
-            return Err(format!(
-                "CreateProcessWithTokenW: {}",
-                std::io::Error::last_os_error()
-            ));
+        if let Some(err) = last_err {
+            return Err(format!("CreateProcessWithTokenW: {}", err));
         }
 
         if pi.h_thread != 0 {
@@ -771,73 +837,78 @@ fn spawn_unelevated_cmd(
     }
 }
 
-/// Opens an external HTTPS URL unelevated via Explorer's user token (safe even when LunaPatcher runs as Admin).
-pub fn open_url_unelevated(url: &str) -> Result<(), String> {
-    let win_dir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
-    let explorer = PathBuf::from(win_dir).join("explorer.exe");
-    let cmd = format!("\"{}\" \"{}\"", explorer.display(), url);
-    if spawn_unelevated_cmd(Some(&explorer), &cmd, None, 0).is_ok() {
-        return Ok(());
+fn validate_https_url(url: &str) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\''))
+    {
+        return Err("Недопустимые символы в URL".into());
     }
-    Command::new(&explorer)
-        .arg(url)
-        .spawn()
-        .map_err(|e| format!("Не удалось открыть ссылку: {}", e))?;
-    Ok(())
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| "Некорректный URL".to_string())?;
+    if parsed.scheme() != "https" || parsed.host_str().is_none() {
+        return Err("Разрешены только корректные https:// ссылки".into());
+    }
+    Ok(parsed.as_str().to_string())
+}
+
+/// Opens an external HTTPS URL strictly unelevated via Explorer's user token (never falls back to elevated browser).
+pub fn open_url_unelevated(url: &str) -> Result<(), String> {
+    let safe_url = validate_https_url(url)?;
+    let explorer = windows_exe("explorer.exe");
+    let cmd = format!("\"{}\" \"{}\"", explorer.display(), safe_url);
+    spawn_unelevated_cmd(Some(&explorer), &cmd, None, 0)
+        .map_err(|e| format!("Не удалось безопасно открыть браузер без прав администратора: {}", e))
+}
+
+fn validate_gui_safe_path(path: &Path) -> Result<String, String> {
+    let s = path.to_string_lossy().to_string();
+    if !is_safe_local_user_path(&s) || s.contains('"') {
+        return Err("Путь содержит недопустимые символы для запуска".into());
+    }
+    Ok(s)
+}
+
+fn validate_cmd_safe_path(path: &Path) -> Result<String, String> {
+    let s = validate_gui_safe_path(path)?;
+    if s.chars()
+        .any(|c| matches!(c, '&' | '|' | '>' | '<' | '^' | '%' | '!'))
+    {
+        return Err("Путь содержит недопустимые спецсимволы для cmd.exe".into());
+    }
+    Ok(s)
 }
 
 fn spawn_gui_clean(client: &Path) -> Result<String, String> {
-    let cmd = format!("\"{}\"", client.display());
-    if spawn_unelevated_cmd(Some(client), &cmd, client.parent(), 0).is_ok() {
-        return Ok(client.display().to_string());
-    }
-
-    Command::new(client)
-        .env_remove("AG_LS_PROXY")
-        .env_remove("HTTP_PROXY")
-        .env_remove("HTTPS_PROXY")
-        .env_remove("ALL_PROXY")
-        .env_remove("http_proxy")
-        .env_remove("https_proxy")
-        .env_remove("all_proxy")
-        .spawn()
-        .map_err(|e| format!("Ошибка запуска {}: {}", client.display(), e))?;
-
-    Ok(client.display().to_string())
+    let safe_path = validate_gui_safe_path(client)?;
+    let cmd = format!("\"{}\"", safe_path);
+    spawn_unelevated_cmd(Some(client), &cmd, client.parent(), 0).map_err(|e| {
+        format!(
+            "Не удалось запустить {} без прав администратора (проверьте explorer.exe): {}",
+            safe_path, e
+        )
+    })?;
+    Ok(safe_path)
 }
 
 fn spawn_cli_clean(cli: &Path) -> Result<String, String> {
-    let comspec = std::env::var("COMSPEC").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".into());
-    let comspec_path = PathBuf::from(&comspec);
+    let safe_cli = validate_cmd_safe_path(cli)?;
+    let comspec_path = system32_exe("cmd.exe");
     let user_dir = std::env::var("USERPROFILE")
         .ok()
         .map(PathBuf::from)
         .filter(|p| p.is_dir());
     let work_dir = user_dir.as_deref().or_else(|| cli.parent());
 
-    let cmd = format!("\"{}\" /K \"\"{}\"\"", comspec, cli.display());
-    if spawn_unelevated_cmd(Some(&comspec_path), &cmd, work_dir, CREATE_NEW_CONSOLE).is_ok() {
-        return Ok(cli.display().to_string());
-    }
-
-    // Use raw_arg so Rust doesn't escape quotes as `\"` inside cmd.exe /K!
-    let mut c = Command::new(&comspec_path);
-    c.raw_arg(format!("/K \"\"{}\"\"", cli.display()))
-        .creation_flags(CREATE_NEW_CONSOLE)
-        .env_remove("AG_LS_PROXY")
-        .env_remove("HTTP_PROXY")
-        .env_remove("HTTPS_PROXY")
-        .env_remove("ALL_PROXY")
-        .env_remove("http_proxy")
-        .env_remove("https_proxy")
-        .env_remove("all_proxy");
-    if let Some(wd) = work_dir {
-        c.current_dir(wd);
-    }
-    c.spawn()
-        .map_err(|e| format!("Ошибка запуска CLI {}: {}", cli.display(), e))?;
-
-    Ok(cli.display().to_string())
+    let cmd = format!("\"{}\" /D /V:OFF /K \"\"{}\"\"", comspec_path.display(), safe_cli);
+    spawn_unelevated_cmd(Some(&comspec_path), &cmd, work_dir, CREATE_NEW_CONSOLE).map_err(|e| {
+        format!(
+            "Не удалось запустить CLI {} без прав администратора (проверьте explorer.exe): {}",
+            safe_cli, e
+        )
+    })?;
+    Ok(safe_cli)
 }
 
 pub fn launch_antigravity_targets(
@@ -986,6 +1057,7 @@ enum ScanOutcome {
     NeedsPatch {
         path: PathBuf,
         name: String,
+        pre_sig: Option<String>,
         bytes: Vec<u8>,
         bin_hits: Vec<usize>,
         str_hits: Vec<usize>,
@@ -1005,6 +1077,8 @@ fn scan_single_binary(bin_path: PathBuf) -> ScanOutcome {
         .unwrap_or("binary")
         .to_string();
 
+    // Snapshot metadata BEFORE reading so a concurrent file swap cannot poison the patched cache.
+    let pre_sig = file_meta_sig(&bin_path);
     let Ok(bytes) = fs::read(&bin_path) else {
         return ScanOutcome::ReadErr { name };
     };
@@ -1016,6 +1090,7 @@ fn scan_single_binary(bin_path: PathBuf) -> ScanOutcome {
         return ScanOutcome::NeedsPatch {
             path: bin_path,
             name,
+            pre_sig,
             bytes,
             bin_hits,
             str_hits,
@@ -1025,7 +1100,12 @@ fn scan_single_binary(bin_path: PathBuf) -> ScanOutcome {
     let has_inex = memmem::find(&bytes, b"inexigible").is_some();
     let has_bin = has_binary_patch(&bytes);
     if has_inex || has_bin {
-        let sig = file_meta_sig(&bin_path);
+        let post_sig = file_meta_sig(&bin_path);
+        let sig = if pre_sig.is_some() && pre_sig == post_sig {
+            pre_sig
+        } else {
+            None
+        };
         ScanOutcome::AlreadyPatched {
             path: bin_path,
             name,
@@ -1113,9 +1193,10 @@ pub fn ensure_patches_with_paths(
             ScanOutcome::NeedsPatch {
                 path: bin_path,
                 name,
+                pre_sig,
                 mut bytes,
-                bin_hits,
-                str_hits,
+                mut bin_hits,
+                mut str_hits,
             } => {
                 if !killed {
                     let n = kill_antigravity();
@@ -1123,6 +1204,27 @@ pub fn ensure_patches_with_paths(
                         details.push(format!("Закрыто процессов Antigravity: {}", n));
                     }
                     killed = true;
+                }
+
+                // Re-verify file didn't change on disk (e.g. auto-update) between scan and kill.
+                if pre_sig.is_some() && file_meta_sig(&bin_path) != pre_sig {
+                    match fs::read(&bin_path) {
+                        Ok(fresh) => {
+                            bin_hits = find_binary_patterns(&fresh);
+                            str_hits = find_ascii(&fresh, b"ineligible");
+                            bytes = fresh;
+                            if bin_hits.is_empty() && str_hits.is_empty() {
+                                ok_count += 1;
+                                details.push(format!("{} обновился и уже пропатчен", name));
+                                continue;
+                            }
+                        }
+                        Err(e) => {
+                            fail_count += 1;
+                            details.push(format!("Ошибка повторного чтения {}: {}", name, e));
+                            continue;
+                        }
+                    }
                 }
 
                 let seq = FILE_OP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1133,7 +1235,6 @@ pub fn ensure_patches_with_paths(
                     details.push(format!("Ошибка создания бэкапа {}: {}", name, e));
                     continue;
                 }
-                prune_old_backups(&bin_path);
 
                 let patch_bytes: [u8; 6] = [0xC6, 0x40, 0x08, 0x01, 0x90, 0x90];
                 for off in &bin_hits {
@@ -1145,6 +1246,7 @@ pub fn ensure_patches_with_paths(
 
                 match atomic_write_file(&bin_path, &bytes) {
                     Ok(_) => {
+                        prune_old_backups(&bin_path);
                         patched_any = true;
                         ok_count += 1;
                         if let Some(sig) = file_meta_sig(&bin_path) {
@@ -1159,6 +1261,7 @@ pub fn ensure_patches_with_paths(
                         ));
                     }
                     Err(e) => {
+                        let _ = fs::remove_file(&bak);
                         fail_count += 1;
                         details.push(format!("Ошибка записи {}: {}", name, e));
                     }
@@ -1180,5 +1283,33 @@ pub fn ensure_patches_with_paths(
         patched_now: patched_any,
         cache_changed,
         details,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn https_url_validator_blocks_injection_and_non_https() {
+        assert!(validate_https_url("https://chatgpt.com/").is_ok());
+        assert!(validate_https_url("https://t.me/LunaPatcherAG").is_ok());
+        assert!(validate_https_url("http://chatgpt.com/").is_err());
+        assert!(validate_https_url("file:///C:/Windows/cmd.exe").is_err());
+        assert!(validate_https_url("https://chatgpt.com/\" & calc").is_err());
+        assert!(validate_https_url("https://chatgpt.com/\ncalc").is_err());
+        assert!(validate_https_url("https://").is_err());
+
+        assert!(validate_cmd_safe_path(Path::new(r"C:\Users\me\agy\agy.exe")).is_ok());
+        assert!(validate_cmd_safe_path(Path::new(r"C:\bad&calc\agy.exe")).is_err());
+        assert!(!is_ag_backend_proc("language_server_windows_x64.exe", None));
+        assert!(!is_ag_backend_proc(
+            "language_server_windows_x64.exe",
+            Some(r"c:\users\me\appdata\local\programs\windsurf\language_server_windows_x64.exe")
+        ));
+        assert!(is_ag_backend_proc(
+            "language_server_windows_x64.exe",
+            Some(r"c:\users\me\appdata\local\programs\antigravity\language_server_windows_x64.exe")
+        ));
     }
 }

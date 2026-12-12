@@ -3,6 +3,7 @@ use std::ffi::OsStr;
 use std::net::UdpSocket as StdUdpSocket;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Mutex as StdMutex, OnceLock};
@@ -106,6 +107,75 @@ struct OpenFileNameW {
 #[link(name = "kernel32")]
 extern "system" {
     fn GetLastError() -> u32;
+    fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+    fn GetSystemWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32;
+}
+
+#[link(name = "bcrypt")]
+extern "system" {
+    fn BCryptGenRandom(
+        h_algorithm: *mut std::ffi::c_void,
+        pb_buffer: *mut u8,
+        cb_buffer: u32,
+        dw_flags: u32,
+    ) -> i32;
+}
+
+const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+
+/// Resolves an executable inside `%SystemRoot%\System32` via `GetSystemDirectoryW` to prevent CWD/PATH hijacking.
+pub fn system32_exe(rel_path: &str) -> PathBuf {
+    let mut buf = [0u16; 512];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let base = if len > 0 && len < buf.len() {
+        PathBuf::from(String::from_utf16_lossy(&buf[..len]))
+    } else {
+        PathBuf::from(r"C:\Windows\System32")
+    };
+    base.join(rel_path)
+}
+
+/// Resolves an executable inside `%SystemRoot%` (e.g. `explorer.exe`) via `GetSystemWindowsDirectoryW`.
+pub fn windows_exe(rel_path: &str) -> PathBuf {
+    let mut buf = [0u16; 512];
+    let len = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let base = if len > 0 && len < buf.len() {
+        PathBuf::from(String::from_utf16_lossy(&buf[..len]))
+    } else {
+        PathBuf::from(r"C:\Windows")
+    };
+    base.join(rel_path)
+}
+
+/// Generates `n_bytes` of cryptographically strong random bytes as lowercase hex using Windows `BCryptGenRandom`.
+pub fn random_hex(n_bytes: usize) -> String {
+    let mut buf = vec![0u8; n_bytes];
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status != 0 {
+        // Extremely unlikely fallback if CNG is unavailable: mix high-res time + pid.
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(1)
+            .to_le_bytes();
+        let p = std::process::id().to_le_bytes();
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = t[i % t.len()] ^ p[i % p.len()] ^ ((i as u8).wrapping_mul(31));
+        }
+    }
+    let mut out = String::with_capacity(n_bytes * 2);
+    for b in buf {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{:02x}", b);
+    }
+    out
 }
 
 #[link(name = "advapi32")]
@@ -137,6 +207,7 @@ extern "system" {
 
 #[link(name = "user32")]
 extern "system" {
+    fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
     fn SetWindowLongPtrW(hwnd: isize, index: i32, new_long: isize) -> isize;
     fn CallWindowProcW(prev: isize, hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
     fn DefWindowProcW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
@@ -284,11 +355,12 @@ pub fn ensure_dnscache_running() -> Result<bool, String> {
     };
 
     if !started_win32 {
-        let _ = Command::new("sc")
+        let sc = system32_exe("sc.exe");
+        let _ = Command::new(&sc)
             .args(["config", "Dnscache", "start=", "auto"])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
-        let _ = Command::new("sc")
+        let _ = Command::new(&sc)
             .args(["start", "Dnscache"])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
@@ -410,6 +482,11 @@ pub fn install_shutdown_hook(main_hwnd: isize, on_query_resume: fn(), on_confirm
     let _ = RESUME_CB.set(on_query_resume);
     let _ = END_SESSION_CB.set(on_confirmed_shutdown);
     unsafe {
+        // Pre-seed ORIG_WNDPROC before SetWindowLongPtrW so no concurrent message ever sees 0.
+        let current = GetWindowLongPtrW(main_hwnd, GWLP_WNDPROC);
+        if current != 0 {
+            ORIG_WNDPROC.store(current, Ordering::SeqCst);
+        }
         let prev = SetWindowLongPtrW(
             main_hwnd,
             GWLP_WNDPROC,
@@ -510,4 +587,22 @@ pub fn send_windows_notification(main_hwnd: isize, title: &str, body: &str, kind
             }
         }
     });
+}
+
+/// Removes any active toast icon cleanly on app exit so no ghost tray icon remains.
+pub fn clear_windows_notification(main_hwnd: isize) {
+    if main_hwnd == 0 {
+        return;
+    }
+    TOAST_GEN.fetch_add(1, Ordering::SeqCst);
+    let _guard = toast_mutex().lock();
+    if TOAST_ACTIVE.swap(0, Ordering::SeqCst) == 1 {
+        let mut del: NotifyIconDataW = unsafe { std::mem::zeroed() };
+        del.cb_size = std::mem::size_of::<NotifyIconDataW>() as u32;
+        del.h_wnd = main_hwnd;
+        del.u_id = TOAST_UID;
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &del);
+        }
+    }
 }

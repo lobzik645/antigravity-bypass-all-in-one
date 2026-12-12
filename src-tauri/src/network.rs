@@ -1,3 +1,4 @@
+use crate::syswin::system32_exe;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -8,13 +9,18 @@ use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::mpsc::{self, UnboundedSender};
-use tokio::sync::{Notify, RwLock, Semaphore};
+use tokio::sync::{watch, RwLock, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use winreg::{enums::*, RegKey};
+
+static NRPT_LOCK: OnceLock<StdMutex<()>> = OnceLock::new();
+fn nrpt_mutex() -> &'static StdMutex<()> {
+    NRPT_LOCK.get_or_init(|| StdMutex::new(()))
+}
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const NRPT_COMMENT: &str = "LunaPatcherNRPT_v1";
@@ -67,54 +73,6 @@ pub const TARGET_DOMAINS: &[&str] = &[
     "alkalimakersuiteapplets.pa.googleapis.com",
 ];
 
-/// Full Web AI package routed through Windows NRPT when `web_ai_enabled = true`:
-/// ChatGPT / OpenAI / Sora, Claude / Anthropic, Gemini / NotebookLM / Labs, Grok / xAI, Copilot.
-/// (Perplexity is intentionally kept direct because Cloudflare blocks shared SNI proxies for it;
-/// general internet, games, and `accounts.google.com` also remain 100% direct!)
-pub const WEB_AI_DOMAINS: &[&str] = &[
-    // ChatGPT / OpenAI / Sora
-    "chatgpt.com",
-    ".chatgpt.com",
-    "openai.com",
-    ".openai.com",
-    "oaistatic.com",
-    ".oaistatic.com",
-    "oaiusercontent.com",
-    ".oaiusercontent.com",
-    "sora.com",
-    ".sora.com",
-    // Claude (Anthropic)
-    "claude.ai",
-    ".claude.ai",
-    "anthropic.com",
-    ".anthropic.com",
-    "claude.com",
-    ".claude.com",
-    // Google NotebookLM / Jules / Labs / DeepMind (Gemini & AI Studio are already in TARGET_DOMAINS)
-    "notebooklm.google.com",
-    "notebooklm.google",
-    ".notebooklm.google",
-    "jules.google.com",
-    "labs.google",
-    ".labs.google",
-    "deepmind.google",
-    "proactivebackend-pa.clients6.google.com",
-    // Grok (xAI)
-    "grok.com",
-    ".grok.com",
-    "x.ai",
-    ".x.ai",
-    // Microsoft Copilot & GitHub Copilot
-    "copilot.microsoft.com",
-    "copilot.cloud.microsoft",
-    "copilot.com",
-    ".copilot.com",
-    "sydney.bing.com",
-    "edgeservices.bing.com",
-    "githubcopilot.com",
-    ".githubcopilot.com",
-];
-
 /// Verified SNI proxies that reliably proxy `www.googleapis.com` & `oauth2.googleapis.com` (prevents first-launch OAuth TLS timeout!).
 pub const OAUTH_SNI_FALLBACK_IPS: &[&str] = &[
     "188.130.251.99", // tamaev-gifts.xyz (417ms)
@@ -122,24 +80,8 @@ pub const OAUTH_SNI_FALLBACK_IPS: &[&str] = &[
     "179.254.186.80", // dagami US
 ];
 
-/// Verified SNI proxies that pass Web AI families (91.218.247.249 & 46.183.16.27 pass Gemini WITHOUT Google /sorry!).
-pub const WEB_AI_SNI_FALLBACK_IPS: &[&str] = &[
-    "91.218.247.249",  // luma.dagami.ru: Gemini 200 OK (no /sorry!), ChatGPT, Claude, Grok, Copilot
-    "46.183.16.27",    // sync.bezmezhau: Gemini 200 OK (no /sorry!), ChatGPT
-    "31.58.216.201",   // bezmezhau: fast backup (ChatGPT, Claude, Grok, Copilot)
-    "191.217.212.117", // wlrus: fast backup (ChatGPT, Claude, Grok, Copilot)
-    "31.31.207.68",    // webshiftvpn: backup
-];
-
-pub fn active_nrpt_domains(web_ai_enabled: bool) -> Vec<&'static str> {
-    let mut list = Vec::with_capacity(
-        TARGET_DOMAINS.len() + if web_ai_enabled { WEB_AI_DOMAINS.len() } else { 0 },
-    );
-    list.extend_from_slice(TARGET_DOMAINS);
-    if web_ai_enabled {
-        list.extend_from_slice(WEB_AI_DOMAINS);
-    }
-    list
+pub fn active_nrpt_domains() -> &'static [&'static str] {
+    TARGET_DOMAINS
 }
 
 /// Built-in pool of live-verified SNI proxy IPs (NL/DE/US + RU-entry foreign-egress tunnels) used as
@@ -210,44 +152,28 @@ fn matches_domain_list(clean: &str, list: &[&str]) -> bool {
     })
 }
 
-fn is_web_ai_routed_domain(qname: &str) -> bool {
-    let clean = qname.trim_end_matches('.').to_lowercase();
-    matches_domain_list(&clean, WEB_AI_DOMAINS)
-        || matches!(
-            clean.as_str(),
-            "gemini.google.com"
-                | "aistudio.google.com"
-                | "geminiweb-pa.clients6.google.com"
-                | "alkalimakersuite-pa.clients6.google.com"
-        )
-}
-
-fn is_target_domain(qname: &str, web_ai_enabled: bool) -> bool {
+fn is_target_domain(qname: &str) -> bool {
     let clean = qname.trim_end_matches('.').to_lowercase();
     matches_domain_list(&clean, TARGET_DOMAINS)
-        || (web_ai_enabled && matches_domain_list(&clean, WEB_AI_DOMAINS))
 }
 
 /// Local relay auto-rewrite & resilience config:
 /// - `oauth_proxy_ip`: dedicated verified SNI proxy for `www.googleapis.com` / `oauth2.googleapis.com`
 ///   when the primary Smart DNS doesn't proxy OAuth (prevents first-launch OAuth TLS handshake timeout!).
-/// - `web_ai_proxy_ip`: dedicated verified SNI proxy for Web AI sites (ChatGPT, Claude, Gemini, Grok, Copilot)
-///   when the primary Antigravity Smart DNS proxy doesn't cover Gemini/NotebookLM/Copilot.
 #[derive(Debug, Clone, Default)]
 pub struct RelayProxyOverride {
     pub proxy_ip: Option<Ipv4Addr>,
     pub oauth_proxy_ip: Option<Ipv4Addr>,
-    pub web_ai_proxy_ip: Option<Ipv4Addr>,
     pub rewrite_ai_direct: bool,
     pub rewrite_oauth_direct: bool,
     pub direct_sni_only: bool,
     pub http1_only: bool,
-    pub web_ai_enabled: bool,
 }
 
 static NRPT_GUID_SEQ: AtomicU64 = AtomicU64::new(1);
 static RELAY_IP_CURSOR: AtomicUsize = AtomicUsize::new(0);
 static SHARED_PROBE_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static SHARED_WEB_AI_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 static IP_COUNTRY_CACHE: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
 
 #[repr(C)]
@@ -354,12 +280,12 @@ fn notify_dnscache_policy_reload() {
             hmod = LoadLibraryW(dll_w.as_ptr());
         }
         if hmod != 0 {
-            let p_notify = GetProcAddress(hmod, b"DnsNotifyResolver\0".as_ptr());
+            let p_notify = GetProcAddress(hmod, c"DnsNotifyResolver".as_ptr().cast());
             if !p_notify.is_null() {
                 let f: DnsNotifyResolverFn = std::mem::transmute(p_notify);
                 let _ = f(0, std::ptr::null());
             }
-            let p_unreach = GetProcAddress(hmod, b"FlushDnsPolicyUnreachableStatus\0".as_ptr());
+            let p_unreach = GetProcAddress(hmod, c"FlushDnsPolicyUnreachableStatus".as_ptr().cast());
             if !p_unreach.is_null() {
                 let f: FlushUnreachableFn = std::mem::transmute(p_unreach);
                 let _ = f();
@@ -377,13 +303,14 @@ pub fn has_gpo_nrpt_override() -> bool {
     false
 }
 
-/// Replaces `"http.proxy": "...53129..."` in-place while preserving JSONC comments and formatting.
+/// Replaces ALL `"http.proxy": "...53129..."` values in-place while preserving JSONC comments and formatting.
 fn clean_proxy_in_jsonc(raw: &str) -> Option<String> {
     let bytes = raw.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
     let mut in_line_comment = false;
     let mut in_block_comment = false;
+    let mut spans: Vec<(usize, usize)> = Vec::new();
 
     while i < len {
         if in_line_comment {
@@ -455,11 +382,11 @@ fn clean_proxy_in_jsonc(raw: &str) -> Option<String> {
                             }
                             v += 1;
                         }
-                        if v < len && raw[val_start..v].contains("53129") {
-                            let mut out = String::with_capacity(raw.len());
-                            out.push_str(&raw[..val_start]);
-                            out.push_str(&raw[v..]);
-                            return Some(out);
+                        if v < len {
+                            if raw[val_start..v].contains("53129") {
+                                spans.push((val_start, v));
+                            }
+                            i = v + 1;
                         }
                     }
                 }
@@ -470,7 +397,17 @@ fn clean_proxy_in_jsonc(raw: &str) -> Option<String> {
         i += 1;
     }
 
-    None
+    if spans.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut cursor = 0usize;
+    for (s, e) in spans {
+        out.push_str(&raw[cursor..s]);
+        cursor = e;
+    }
+    out.push_str(&raw[cursor..]);
+    Some(out)
 }
 
 pub fn clean_stale_proxy() -> Vec<String> {
@@ -493,15 +430,6 @@ pub fn clean_stale_proxy() -> Vec<String> {
                         fixed.push(format!("Удалена переменная {} {}", scope, var));
                     }
                 }
-            }
-        }
-    }
-
-    // Also strip stale proxy variables from our own process environment so newly spawned children never inherit them.
-    for var in ["AG_LS_PROXY", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
-        if let Ok(val) = std::env::var(var) {
-            if var.eq_ignore_ascii_case("AG_LS_PROXY") || val.contains("53129") {
-                std::env::remove_var(var);
             }
         }
     }
@@ -555,7 +483,7 @@ unsafe fn read_pwstr(ptr: *const u16) -> String {
         return String::new();
     }
     let mut len = 0usize;
-    while *ptr.add(len) != 0 && len < 512 {
+    while len < 512 && *ptr.add(len) != 0 {
         len += 1;
     }
     String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
@@ -578,10 +506,23 @@ fn default_route_scores() -> HashMap<u32, DefaultRouteScore> {
         if rc != ERROR_INSUFFICIENT_BUFFER || size < 4 {
             return map;
         }
-        let words = ((size as usize) + 64).div_ceil(4);
-        let mut buf: Vec<u32> = vec![0u32; words];
-        let mut alloc_bytes = (buf.len() * 4) as u32;
-        if GetIpForwardTable(buf.as_mut_ptr() as *mut c_void, &mut alloc_bytes, 0) != 0 {
+        let mut buf: Vec<u32> = Vec::new();
+        let mut fetched = false;
+        for _ in 0..3 {
+            let words = ((size as usize).saturating_add(4096)).div_ceil(4);
+            buf.resize(words, 0u32);
+            let mut alloc_bytes = (buf.len() * 4) as u32;
+            let rc2 = GetIpForwardTable(buf.as_mut_ptr() as *mut c_void, &mut alloc_bytes, 0);
+            if rc2 == 0 {
+                fetched = true;
+                break;
+            }
+            if rc2 != ERROR_INSUFFICIENT_BUFFER {
+                return map;
+            }
+            size = alloc_bytes.max(size.saturating_add(4096));
+        }
+        if !fetched || buf.is_empty() {
             return map;
         }
         let num = buf[0] as usize;
@@ -787,7 +728,7 @@ pub fn optimize_tun_mtu(vpn: &VpnInfo, target_mtu: u32) -> bool {
     }
     let idx = vpn.if_index.to_string();
     let mtu_arg = format!("mtu={}", clamped);
-    Command::new("netsh")
+    Command::new(system32_exe("netsh.exe"))
         .args(["interface", "ipv4", "set", "subinterface", &idx, &mtu_arg, "store=active"])
         .creation_flags(CREATE_NO_WINDOW)
         .status()
@@ -813,6 +754,7 @@ fn is_our_nrpt_comment(comment: &str) -> bool {
 /// Pure native Windows Registry NRPT removal + Dnscache policy notification + cache flush.
 /// Removes BOTH current LunaPatcher rules and legacy AntigravityControl rules.
 pub fn remove_nrpt_rules() {
+    let _guard = nrpt_mutex().lock().unwrap_or_else(|e| e.into_inner());
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     let mut removed_any = false;
     if let Ok(cfg_key) = hklm.open_subkey_with_flags(NRPT_REG_PATH, KEY_READ | KEY_WRITE) {
@@ -843,7 +785,8 @@ pub fn remove_nrpt_rules() {
 /// 1) Creates ONE GUID subkey per domain FIRST (with ConfigOptions=0x8 written LAST on each).
 /// 2) Deletes all previous LunaPatcher/Antigravity GUIDs AFTER every new rule is complete (zero gap).
 /// 3) Notifies Dnscache ONCE (`DnsNotifyResolver` + `FlushDnsPolicyUnreachableStatus`), waits 40ms, then flushes DNS cache.
-pub fn apply_nrpt_rules(bind_ip: &str, web_ai_enabled: bool) -> Result<(), String> {
+pub fn apply_nrpt_rules(bind_ip: &str) -> Result<(), String> {
+    let _guard = nrpt_mutex().lock().unwrap_or_else(|e| e.into_inner());
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     let (cfg_key, _) = hklm
         .create_subkey(NRPT_REG_PATH)
@@ -860,40 +803,51 @@ pub fn apply_nrpt_rules(bind_ip: &str, web_ai_enabled: bool) -> Result<(), Strin
         }
     }
 
-    let domains = active_nrpt_domains(web_ai_enabled);
+    let domains = active_nrpt_domains();
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(1);
     let seq = NRPT_GUID_SEQ.fetch_add(1, Ordering::SeqCst);
     let batch_tag = ((ts ^ (seq << 16)) & 0xFFFF_FFFF) as u32;
-    let mut created_guids: HashSet<String> = HashSet::with_capacity(domains.len());
+    let mut created_guids: Vec<String> = Vec::with_capacity(domains.len());
 
-    for (idx, domain) in domains.iter().enumerate() {
-        let new_guid = format!(
-            "{{4C554E41-4E52-5054-{:04X}-{:08X}{:04X}}}",
-            (seq & 0xFFFF) as u16,
-            batch_tag,
-            (idx as u16) + 1
-        );
-        let (rule_key, _) = cfg_key
-            .create_subkey(&new_guid)
-            .map_err(|e| format!("Создание NRPT правила ({}): {}", domain, e))?;
+    let write_res: Result<(), String> = (|| {
+        for (idx, domain) in domains.iter().enumerate() {
+            let new_guid = format!(
+                "{{4C554E41-4E52-5054-{:04X}-{:08X}{:04X}}}",
+                (seq & 0xFFFF) as u16,
+                batch_tag,
+                (idx as u16) + 1
+            );
+            let (rule_key, _) = cfg_key
+                .create_subkey(&new_guid)
+                .map_err(|e| format!("Создание NRPT правила ({}): {}", domain, e))?;
+            created_guids.push(new_guid);
 
-        let single_name: Vec<String> = vec![(*domain).to_string()];
-        rule_key.set_value("Comment", &NRPT_COMMENT).map_err(|e| e.to_string())?;
-        rule_key.set_value("DisplayName", &"LunaPatcher Smart DNS").map_err(|e| e.to_string())?;
-        rule_key.set_value("IPSECCARestriction", &"").map_err(|e| e.to_string())?;
-        rule_key.set_value("GenericDNSServers", &bind_ip).map_err(|e| e.to_string())?;
-        rule_key.set_value("Name", &single_name).map_err(|e| e.to_string())?;
-        rule_key.set_value("Version", &0x2u32).map_err(|e| e.to_string())?;
-        // Write ConfigOptions last so Dnscache never reads a half-populated rule.
-        rule_key.set_value("ConfigOptions", &0x8u32).map_err(|e| e.to_string())?;
-        created_guids.insert(new_guid.to_lowercase());
+            let single_name: Vec<String> = vec![(*domain).to_string()];
+            rule_key.set_value("Comment", &NRPT_COMMENT).map_err(|e| e.to_string())?;
+            rule_key.set_value("DisplayName", &"LunaPatcher Smart DNS").map_err(|e| e.to_string())?;
+            rule_key.set_value("IPSECCARestriction", &"").map_err(|e| e.to_string())?;
+            rule_key.set_value("GenericDNSServers", &bind_ip).map_err(|e| e.to_string())?;
+            rule_key.set_value("Name", &single_name).map_err(|e| e.to_string())?;
+            rule_key.set_value("Version", &0x2u32).map_err(|e| e.to_string())?;
+            // Write ConfigOptions last so Dnscache never reads a half-populated rule.
+            rule_key.set_value("ConfigOptions", &0x8u32).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        for g in created_guids {
+            let _ = cfg_key.delete_subkey_all(&g);
+        }
+        return Err(e);
     }
 
+    let created_low: HashSet<String> = created_guids.iter().map(|g| g.to_lowercase()).collect();
     for old in old_keys {
-        if !created_guids.contains(&old.to_lowercase()) {
+        if !created_low.contains(&old.to_lowercase()) {
             let _ = cfg_key.delete_subkey_all(&old);
         }
     }
@@ -969,18 +923,30 @@ fn build_a_query(domain: &str) -> Vec<u8> {
     buf
 }
 
-fn skip_dns_name(data: &[u8], mut pos: usize) -> usize {
+fn skip_dns_name(data: &[u8], mut pos: usize) -> Option<usize> {
     while pos < data.len() {
         let len = data[pos];
         if len == 0 {
-            return pos + 1;
+            return Some(pos + 1);
         }
-        if (len & 0xC0) == 0xC0 {
-            return pos + 2;
+        match len & 0xC0 {
+            0xC0 => {
+                if pos + 2 <= data.len() {
+                    return Some(pos + 2);
+                }
+                return None;
+            }
+            0x00 => {
+                let next = pos + 1 + (len as usize);
+                if next > data.len() {
+                    return None;
+                }
+                pos = next;
+            }
+            _ => return None, // RFC 1035 reserved label bits (01 / 10)
         }
-        pos += (len as usize) + 1;
     }
-    pos
+    None
 }
 
 fn parse_a_records(data: &[u8]) -> Vec<String> {
@@ -992,20 +958,26 @@ fn parse_a_records(data: &[u8]) -> Vec<String> {
     let an = u16::from_be_bytes([data[6], data[7]]) as usize;
     let mut pos = 12;
     for _ in 0..qd {
-        pos = skip_dns_name(data, pos) + 4;
-        if pos >= data.len() {
+        let Some(next) = skip_dns_name(data, pos) else { return ips };
+        pos = next + 4;
+        if pos > data.len() {
             return ips;
         }
     }
     for _ in 0..an {
-        pos = skip_dns_name(data, pos);
+        let Some(next) = skip_dns_name(data, pos) else { break };
+        pos = next;
         if pos + 10 > data.len() {
             break;
         }
         let rtype = u16::from_be_bytes([data[pos], data[pos + 1]]);
+        let rclass = u16::from_be_bytes([data[pos + 2], data[pos + 3]]);
         let rdlen = u16::from_be_bytes([data[pos + 8], data[pos + 9]]) as usize;
         pos += 10;
-        if rtype == 1 && rdlen == 4 && pos + 4 <= data.len() {
+        if pos + rdlen > data.len() {
+            break;
+        }
+        if rtype == 1 && rclass == 1 && rdlen == 4 {
             ips.push(format!("{}.{}.{}.{}", data[pos], data[pos + 1], data[pos + 2], data[pos + 3]));
         }
         pos += rdlen;
@@ -1022,15 +994,23 @@ fn clamp_answer_ttls(data: &mut [u8], max_client_ttl: u32) -> u64 {
     let an = u16::from_be_bytes([data[6], data[7]]) as usize;
     let mut pos = 12;
     for _ in 0..qd {
-        pos = skip_dns_name(data, pos) + 4;
-        if pos >= data.len() {
+        let Some(next) = skip_dns_name(data, pos) else {
+            return DNS_MIN_TTL_SECS;
+        };
+        pos = next + 4;
+        if pos > data.len() {
             return DNS_MIN_TTL_SECS;
         }
     }
     let mut min_ttl: Option<u32> = None;
     for _ in 0..an {
-        pos = skip_dns_name(data, pos);
+        let Some(next) = skip_dns_name(data, pos) else { break };
+        pos = next;
         if pos + 10 > data.len() {
+            break;
+        }
+        let rdlen = u16::from_be_bytes([data[pos + 8], data[pos + 9]]) as usize;
+        if pos + 10 + rdlen > data.len() {
             break;
         }
         let ttl = u32::from_be_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]]);
@@ -1038,7 +1018,6 @@ fn clamp_answer_ttls(data: &mut [u8], max_client_ttl: u32) -> u64 {
         let clamped = ttl.clamp(15, max_client_ttl);
         let bytes = clamped.to_be_bytes();
         data[pos + 4..pos + 8].copy_from_slice(&bytes);
-        let rdlen = u16::from_be_bytes([data[pos + 8], data[pos + 9]]) as usize;
         pos += 10 + rdlen;
     }
     min_ttl
@@ -1122,13 +1101,19 @@ fn build_synthetic_a_response(req: &[u8], q_end: usize, ip: Ipv4Addr, ttl: u32) 
     resp
 }
 
-/// Extracts host and port from a DoH URL cleanly (handles `:8443`, `:2053`, query strings, uppercase).
+/// Extracts host and port from a DoH URL cleanly (handles `:8443`, `:2053`, query strings, uppercase, IPv6).
 pub fn extract_host_and_port(url: &str) -> (String, u16) {
-    let after_scheme = url
-        .trim()
-        .strip_prefix("https://")
-        .or_else(|| url.trim().strip_prefix("http://"))
-        .unwrap_or(url.trim());
+    if let Ok(parsed) = reqwest::Url::parse(url.trim()) {
+        if let Some(host) = parsed.host_str() {
+            let port = parsed.port_or_known_default().unwrap_or(443);
+            return (host.trim_matches(['[', ']']).to_lowercase(), port);
+        }
+    }
+    let trimmed = url.trim();
+    let after_scheme = trimmed
+        .split_once("://")
+        .map(|(_, r)| r)
+        .unwrap_or(trimmed);
     let authority = after_scheme
         .split(['/', '?', '#'])
         .next()
@@ -1142,16 +1127,7 @@ pub fn extract_host_and_port(url: &str) -> (String, u16) {
 }
 
 pub fn extract_host(url: &str) -> String {
-    let after_scheme = url
-        .trim()
-        .strip_prefix("https://")
-        .or_else(|| url.trim().strip_prefix("http://"))
-        .unwrap_or(url.trim());
-    after_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or(after_scheme)
-        .to_lowercase()
+    extract_host_and_port(url).0
 }
 
 fn base64url_encode_no_pad(input: &[u8]) -> String {
@@ -1297,8 +1273,26 @@ fn check_doh_http_response(r: &reqwest::Response) -> Result<(), String> {
     Ok(())
 }
 
+/// Reads an HTTP response body up to `max_bytes`, failing if the server exceeds the cap (prevents OOM DoS).
+async fn read_body_capped(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length() {
+        if (len as usize) > max_bytes {
+            return Err("Слишком большой ответ".into());
+        }
+    }
+    let mut out = Vec::with_capacity(max_bytes.min(4096));
+    while let Some(chunk) = resp.chunk().await.map_err(|_| "Ошибка чтения ответа".to_string())? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err("Слишком большой ответ".into());
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
 /// Sends an RFC 8484 DoH POST request and automatically falls back to RFC 8484 GET if POST is rejected.
 async fn send_doh_query(client: &reqwest::Client, url: &str, query: &[u8]) -> Result<Vec<u8>, String> {
+    const MAX_DOH_PACKET_BYTES: usize = 4096;
     let post_res = client
         .post(url)
         .header("content-type", "application/dns-message")
@@ -1310,9 +1304,9 @@ async fn send_doh_query(client: &reqwest::Client, url: &str, query: &[u8]) -> Re
     let first_err = match post_res {
         Ok(r) => match check_doh_http_response(&r) {
             Ok(()) => {
-                let bytes = r.bytes().await.map_err(|_| "Пустой ответ".to_string())?;
+                let bytes = read_body_capped(r, MAX_DOH_PACKET_BYTES).await?;
                 if bytes.len() >= 12 && (bytes[2] & 0x80) != 0 {
-                    return Ok(bytes.to_vec());
+                    return Ok(bytes);
                 }
                 "Повреждённый DNS-пакет".to_string()
             }
@@ -1339,9 +1333,9 @@ async fn send_doh_query(client: &reqwest::Client, url: &str, query: &[u8]) -> Re
             .await
         {
             if check_doh_http_response(&r).is_ok() {
-                if let Ok(bytes) = r.bytes().await {
+                if let Ok(bytes) = read_body_capped(r, MAX_DOH_PACKET_BYTES).await {
                     if bytes.len() >= 12 && (bytes[2] & 0x80) != 0 {
-                        return Ok(bytes.to_vec());
+                        return Ok(bytes);
                     }
                 }
             }
@@ -1393,49 +1387,94 @@ fn is_google_sorry_or_geo_redirect(resp: &reqwest::Response) -> Option<&'static 
     None
 }
 
-/// Measures actual TLS + HTTP TTFB to a specific hostname via a pinned SNI proxy IP WITHOUT following redirects.
-/// Rejects Google `/sorry/index` captcha redirects and `location=unsupported` redirects!
-async fn probe_sni_on_ip_no_redirect(ip_str: &str, host: &str, path: &str) -> Option<u64> {
-    let ip: IpAddr = ip_str.parse().ok()?;
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
-        .resolve(host, SocketAddr::new(ip, 443))
-        .connect_timeout(Duration::from_millis(2400))
-        .timeout(Duration::from_millis(4200))
-        .build()
-        .ok()?;
-    let started = Instant::now();
-    let res = client
-        .get(format!("https://{}{}", host, path))
-        .header(
-            reqwest::header::USER_AGENT,
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
-        )
-        .send()
-        .await
-        .ok()?;
-    if is_google_sorry_or_geo_redirect(&res).is_some() {
-        return None;
+fn detect_web_ai_block_in_body(body_lower: &str) -> Option<&'static str> {
+    if body_lower.contains("google.com/sorry")
+        || body_lower.contains("/sorry/index")
+        || body_lower.contains("unusual traffic from your computer")
+        || body_lower.contains("подозрительный трафик")
+    {
+        return Some("Google /sorry (капча)");
     }
-    let code = res.status().as_u16();
-    if matches!(code, 200..=399 | 401 | 403) {
-        Some(started.elapsed().as_millis() as u64)
+    if body_lower.contains("location=unsupported")
+        || body_lower.contains("not available in your country")
+        || body_lower.contains("unsupported_country")
+        || body_lower.contains("unsupported country")
+        || body_lower.contains("country is not supported")
+    {
+        return Some("Регион не поддерживается");
+    }
+    if body_lower.contains("you have been blocked")
+        || body_lower.contains("error 1020")
+        || body_lower.contains("access denied")
+    {
+        return Some("Блок WAF / IP (403)");
+    }
+    None
+}
+
+/// Shared Web-AI response check: rejects Google `/sorry`, geo-block redirects/pages, and non-challenge 403 WAF bans.
+/// Allows `403` ONLY when Cloudflare serves an interactive browser JS challenge (`cf-mitigated: challenge`) with no block text.
+pub(crate) async fn classify_web_ai_response(mut resp: reqwest::Response) -> (bool, u16, Option<&'static str>) {
+    let code = resp.status().as_u16();
+    if let Some(reason) = is_google_sorry_or_geo_redirect(&resp) {
+        return (false, code, Some(reason));
+    }
+    let is_cf_challenge = resp
+        .headers()
+        .get("cf-mitigated")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.eq_ignore_ascii_case("challenge"))
+        .unwrap_or(false);
+
+    if code == 200 || code == 403 {
+        let mut prefix = Vec::with_capacity(4096);
+        while prefix.len() < 4096 {
+            match tokio::time::timeout(Duration::from_millis(600), resp.chunk()).await {
+                Ok(Ok(Some(chunk))) => {
+                    let take = (4096 - prefix.len()).min(chunk.len());
+                    prefix.extend_from_slice(&chunk[..take]);
+                }
+                _ => break,
+            }
+        }
+        let body_low = String::from_utf8_lossy(&prefix).to_lowercase();
+        if let Some(reason) = detect_web_ai_block_in_body(&body_low) {
+            return (false, code, Some(reason));
+        }
+    }
+
+    if code == 403 {
+        if is_cf_challenge {
+            return (true, code, Some("CF-проверка (браузер OK)"));
+        }
+        return (false, code, Some("Блок WAF / региона (403)"));
+    }
+    if matches!(code, 200..=399) {
+        (true, code, None)
     } else {
-        None
+        (false, code, None)
     }
 }
 
-/// Finds the fastest live SNI proxy IP that completes TLS to `www.googleapis.com/oauth2/v2/userinfo`.
-/// Prevents first-launch `Get "https://www.googleapis.com/oauth2/v2/userinfo": net/http: TLS handshake timeout`
-/// even when the primary Smart DNS (e.g. bezmezhau/wlrus) doesn't proxy `www.googleapis.com`.
-pub async fn probe_oauth_sni_fallback() -> Option<Ipv4Addr> {
+/// Finds the fastest live SNI proxy IP that completes TLS to `www.googleapis.com/oauth2/v2/userinfo`,
+/// skipping IPs in `banned` (unless all candidates are banned).
+pub async fn probe_oauth_sni_fallback(banned: &HashSet<Ipv4Addr>) -> Option<Ipv4Addr> {
+    let mut candidates: Vec<Ipv4Addr> = OAUTH_SNI_FALLBACK_IPS
+        .iter()
+        .filter_map(|s| s.parse::<Ipv4Addr>().ok())
+        .filter(|ip| !banned.contains(ip))
+        .collect();
+    if candidates.is_empty() {
+        candidates = OAUTH_SNI_FALLBACK_IPS
+            .iter()
+            .filter_map(|s| s.parse::<Ipv4Addr>().ok())
+            .collect();
+    }
     let mut set = JoinSet::new();
-    for &ip_str in OAUTH_SNI_FALLBACK_IPS {
-        let Ok(v4) = ip_str.parse::<Ipv4Addr>() else { continue };
+    for v4 in candidates {
         set.spawn(async move {
-            let ms = probe_sni_on_ip(ip_str, "www.googleapis.com", "/oauth2/v2/userinfo", true).await?;
+            let ip_s = v4.to_string();
+            let ms = probe_sni_on_ip(&ip_s, "www.googleapis.com", "/oauth2/v2/userinfo", true).await?;
             Some((v4, ms))
         });
     }
@@ -1446,50 +1485,6 @@ pub async fn probe_oauth_sni_fallback() -> Option<Ipv4Addr> {
         }
     }
     None
-}
-
-/// Finds the fastest live SNI proxy IP that passes ALL Web AI families WITHOUT Google `/sorry` captcha:
-/// Tier 1 (ideal): passes `gemini.google.com` (no `/sorry`!) AND `copilot.microsoft.com` AND `claude.ai`.
-/// Tier 2 (fallback if all proxies hit Gemini `/sorry`): passes `chatgpt.com` AND `copilot.microsoft.com`.
-pub async fn probe_web_ai_sni_fallback(preferred_ip: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
-    let mut candidates: Vec<Ipv4Addr> = Vec::new();
-    if let Some(pref) = preferred_ip {
-        candidates.push(pref);
-    }
-    for &ip_str in WEB_AI_SNI_FALLBACK_IPS {
-        if let Ok(v4) = ip_str.parse::<Ipv4Addr>() {
-            if !candidates.contains(&v4) {
-                candidates.push(v4);
-            }
-        }
-    }
-    let mut set = JoinSet::new();
-    for v4 in candidates {
-        set.spawn(async move {
-            let ip_s = v4.to_string();
-            let (gem, cop, claude) = tokio::join!(
-                probe_sni_on_ip_no_redirect(&ip_s, "gemini.google.com", "/"),
-                probe_sni_on_ip_no_redirect(&ip_s, "copilot.microsoft.com", "/"),
-                probe_sni_on_ip_no_redirect(&ip_s, "claude.ai", "/")
-            );
-            let full_clean = gem.is_some() && cop.is_some() && claude.is_some();
-            let partial_ok = cop.is_some() && claude.is_some();
-            (v4, full_clean, partial_ok)
-        });
-    }
-    let mut fallback_ip: Option<Ipv4Addr> = None;
-    while let Some(res) = set.join_next().await {
-        if let Ok((v4, full_clean, partial_ok)) = res {
-            if full_clean {
-                set.abort_all();
-                return Some(v4);
-            }
-            if partial_ok && fallback_ip.is_none() {
-                fallback_ip = Some(v4);
-            }
-        }
-    }
-    fallback_ip
 }
 
 /// Measures actual TLS + HTTP TTFB to daily-cloudcode-pa.googleapis.com via a specific resolved proxy IP.
@@ -1538,8 +1533,8 @@ async fn lookup_ip_country(ip: &str) -> Option<String> {
     if let Some(cli) = client {
         if let Ok(resp) = cli.get(format!("https://ipinfo.io/{}/country", ip)).send().await {
             if resp.status().is_success() {
-                if let Ok(txt) = resp.text().await {
-                    let cc = txt.trim().to_ascii_uppercase();
+                if let Ok(raw) = read_body_capped(resp, 4096).await {
+                    let cc = String::from_utf8_lossy(&raw).trim().to_ascii_uppercase();
                     if cc.len() == 2 && cc.chars().all(|c| c.is_ascii_alphabetic()) {
                         cache.write().await.insert(ip.to_string(), cc.clone());
                         return Some(cc);
@@ -1550,12 +1545,14 @@ async fn lookup_ip_country(ip: &str) -> Option<String> {
         // Fallback when ipinfo.io rate-limits (HTTP 429) or times out
         if let Ok(resp) = cli.get(format!("https://api.country.is/{}", ip)).send().await {
             if resp.status().is_success() {
-                if let Ok(val) = resp.json::<serde_json::Value>().await {
-                    if let Some(cc_raw) = val.get("country").and_then(|v| v.as_str()) {
-                        let cc = cc_raw.trim().to_ascii_uppercase();
-                        if cc.len() == 2 && cc.chars().all(|c| c.is_ascii_alphabetic()) {
-                            cache.write().await.insert(ip.to_string(), cc.clone());
-                            return Some(cc);
+                if let Ok(raw) = read_body_capped(resp, 16384).await {
+                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw) {
+                        if let Some(cc_raw) = val.get("country").and_then(|v| v.as_str()) {
+                            let cc = cc_raw.trim().to_ascii_uppercase();
+                            if cc.len() == 2 && cc.chars().all(|c| c.is_ascii_alphabetic()) {
+                                cache.write().await.insert(ip.to_string(), cc.clone());
+                                return Some(cc);
+                            }
                         }
                     }
                 }
@@ -1701,9 +1698,10 @@ async fn check_google_geo_via_ip(ip_str: &str) -> GoogleGeoCheck {
     else {
         return GoogleGeoCheck::Unknown;
     };
-    let Ok(body) = resp.text().await else {
+    let Ok(raw) = read_body_capped(resp, 65536).await else {
         return GoogleGeoCheck::Unknown;
     };
+    let body = String::from_utf8_lossy(&raw);
     if body.contains("User location is not supported") || body.contains("FAILED_PRECONDITION") {
         GoogleGeoCheck::GeoBlocked
     } else if body.contains("API_KEY_INVALID") || body.contains("INVALID_ARGUMENT") {
@@ -1861,9 +1859,35 @@ pub async fn probe_single_doh(
         };
     }
 
+    if ips.iter().any(|ip| is_invalid_proxy_ip(ip)) {
+        let bad_ip = ips
+            .iter()
+            .find(|ip| is_invalid_proxy_ip(ip))
+            .cloned()
+            .unwrap_or_default();
+        return DnsProbeItem {
+            url,
+            host: display_host,
+            ok: false,
+            latency_ms: None,
+            ip: Some(bad_ip.clone()),
+            reason: format!("Заглушка ({})", bad_ip),
+            bootstrap_ip: used_bootstrap,
+            proxy_country: None,
+            ttfb_verified: false,
+            oauth_ok: false,
+            oauth_proxied: false,
+            ai_full_coverage: false,
+            proxy_geo_risky: false,
+            sni_ai_rewrite: false,
+            sni_oauth_rewrite: false,
+            http1_only: used_http1,
+        };
+    }
+
     let proxy_ips: Vec<String> = ips
         .iter()
-        .filter(|ip| !is_invalid_proxy_ip(ip) && !is_google_direct_ip(ip))
+        .filter(|ip| !is_google_direct_ip(ip))
         .cloned()
         .collect();
     if proxy_ips.is_empty() {
@@ -2176,7 +2200,7 @@ pub fn summarize_dns_failures(results: &[DnsProbeItem]) -> (String, String) {
         ("HTTP ошибки", "HTTP ошибка", c_http),
         ("сетевая ошибка", "прочие сбои", c_other),
     ];
-    buckets.sort_by(|a, b| b.2.cmp(&a.2));
+    buckets.sort_by_key(|a| std::cmp::Reverse(a.2));
 
     let top_short = buckets
         .first()
@@ -2285,18 +2309,21 @@ pub async fn benchmark_all_doh(urls: Vec<String>, allow_bootstrap: bool) -> Vec<
                 )
             });
         }
-        while let Some(Ok((
-            idx,
-            ttfb_opt,
-            oauth_ok,
-            oauth_proxied,
-            sni_oauth_rewrite,
-            ai_full_coverage,
-            sni_ai_rewrite,
-            proxy_country,
-            geo_check,
-        ))) = ttfb_set.join_next().await
-        {
+        while let Some(res) = ttfb_set.join_next().await {
+            let Ok((
+                idx,
+                ttfb_opt,
+                oauth_ok,
+                oauth_proxied,
+                sni_oauth_rewrite,
+                ai_full_coverage,
+                sni_ai_rewrite,
+                proxy_country,
+                geo_check,
+            )) = res
+            else {
+                continue;
+            };
             if let Some(item) = results.get_mut(idx) {
                 item.proxy_country = proxy_country;
                 if geo_check == GoogleGeoCheck::GeoBlocked {
@@ -2488,8 +2515,23 @@ pub struct WebAiProbeItem {
     pub detail: String,
 }
 
-/// Live end-to-end HTTPS check for all 6 Web AI services through Windows system DNS (NRPT / VPN).
-pub async fn probe_web_ai_services() -> Vec<WebAiProbeItem> {
+fn shared_web_ai_client() -> &'static reqwest::Client {
+    SHARED_WEB_AI_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .http1_only()
+            .redirect(reqwest::redirect::Policy::none())
+            .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+            .connect_timeout(Duration::from_millis(3000))
+            .timeout(Duration::from_millis(6500))
+            .pool_max_idle_per_host(0)
+            .build()
+            .unwrap_or_default()
+    })
+}
+
+/// Live end-to-end HTTPS check for all 6 Web AI services through our local WARP/PAC proxy (or direct/VPN when proxy_port is None).
+pub async fn probe_web_ai_services(proxy_port: Option<u16>) -> Vec<WebAiProbeItem> {
     const TARGETS: &[(&str, &str, &str, &str)] = &[
         ("chatgpt", "ChatGPT", "chatgpt.com", "https://chatgpt.com/"),
         ("claude", "Claude", "claude.ai", "https://claude.ai/"),
@@ -2509,49 +2551,47 @@ pub async fn probe_web_ai_services() -> Vec<WebAiProbeItem> {
         ),
     ];
 
+    let cli = if let Some(port) = proxy_port {
+        reqwest::Proxy::https(format!("http://127.0.0.1:{}", port))
+            .ok()
+            .and_then(|p| {
+                reqwest::Client::builder()
+                    .proxy(p)
+                    .http1_only()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .connect_timeout(Duration::from_millis(5500))
+                    .timeout(Duration::from_millis(8500))
+                    .pool_max_idle_per_host(0)
+                    .build()
+                    .ok()
+            })
+            .unwrap_or_else(|| shared_web_ai_client().clone())
+    } else {
+        shared_web_ai_client().clone()
+    };
     let mut set = JoinSet::new();
     for (idx, &(id, name, host, url)) in TARGETS.iter().enumerate() {
+        let cli_c = cli.clone();
         set.spawn(async move {
-            let client = reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
-                .connect_timeout(Duration::from_millis(3000))
-                .timeout(Duration::from_millis(4500))
-                .pool_max_idle_per_host(0)
-                .build();
-
-            let Ok(cli) = client else {
-                return (
-                    idx,
-                    WebAiProbeItem {
-                        id: id.into(),
-                        name: name.into(),
-                        host: host.into(),
-                        url: url.into(),
-                        ok: false,
-                        latency_ms: None,
-                        detail: "Ошибка клиента".into(),
-                    },
-                );
-            };
-
             let started = Instant::now();
-            match cli
+            match cli_c
                 .get(url)
                 .header(
                     reqwest::header::USER_AGENT,
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
                 )
                 .send()
                 .await
             {
                 Ok(resp) => {
                     let ms = started.elapsed().as_millis() as u64;
-                    let code = resp.status().as_u16();
-                    let blocked_reason = is_google_sorry_or_geo_redirect(&resp);
-                    // 200..=399 = direct page/redirect, 401/403 = Cloudflare/auth gate (TLS & route healthy!).
-                    let ok = blocked_reason.is_none() && matches!(code, 200..=399 | 401 | 403);
+                    let (ok, code, note) = classify_web_ai_response(resp).await;
+                    let detail = match (ok, note) {
+                        (true, Some(n)) => format!("{} · {} мс", n, ms),
+                        (true, None) => format!("HTTP {} · {} мс", code, ms),
+                        (false, Some(n)) => n.into(),
+                        (false, None) => format!("HTTP {}", code),
+                    };
                     (
                         idx,
                         WebAiProbeItem {
@@ -2561,13 +2601,7 @@ pub async fn probe_web_ai_services() -> Vec<WebAiProbeItem> {
                             url: url.into(),
                             ok,
                             latency_ms: if ok { Some(ms) } else { None },
-                            detail: if let Some(reason) = blocked_reason {
-                                reason.into()
-                            } else if ok {
-                                format!("HTTP {} · {} мс", code, ms)
-                            } else {
-                                format!("HTTP {}", code)
-                            },
+                            detail,
                         },
                     )
                 }
@@ -2608,18 +2642,20 @@ type DnsCache = Arc<RwLock<HashMap<String, CachedDns>>>;
 type RefreshSet = Arc<RwLock<HashSet<String>>>;
 
 pub struct DohRelayHandle {
-    shutdown: Arc<Notify>,
+    shutdown_tx: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
     pub bind_ip: String,
+    pub primary_proxy_ip: Option<Ipv4Addr>,
+    pub oauth_proxy_ip: Option<Ipv4Addr>,
 }
 
 impl DohRelayHandle {
     pub fn signal_stop(&self) {
-        self.shutdown.notify_waiters();
+        let _ = self.shutdown_tx.send(true);
     }
 
     pub async fn stop(mut self) {
-        self.shutdown.notify_waiters();
+        let _ = self.shutdown_tx.send(true);
         if let Some(handle) = self.task.take() {
             let abort_h = handle.abort_handle();
             if tokio::time::timeout(Duration::from_millis(400), handle).await.is_err() {
@@ -2631,7 +2667,7 @@ impl DohRelayHandle {
 
 impl Drop for DohRelayHandle {
     fn drop(&mut self) {
-        self.shutdown.notify_waiters();
+        let _ = self.shutdown_tx.send(true);
         if let Some(handle) = self.task.take() {
             handle.abort();
         }
@@ -2685,8 +2721,6 @@ async fn fetch_doh_upstream(
     proxy_override: &RelayProxyOverride,
 ) -> Option<Vec<u8>> {
     // Dedicated split-proxy routing (0ms local synthetic A-record):
-    // 1) Google OAuth (`www.googleapis.com` / `oauth2.googleapis.com`) -> always served via verified OAuth SNI proxy
-    //    so first-launch OAuth TLS handshake NEVER times out on ISP DPI!
     if qtype == 1 && is_oauth_proxied_domain(qname) {
         if let Some(oip) = proxy_override.oauth_proxy_ip {
             return Some(build_synthetic_a_response(
@@ -2697,19 +2731,8 @@ async fn fetch_doh_upstream(
             ));
         }
     }
-    // 2) Web AI domains -> served via verified full-coverage Web AI SNI proxy (ChatGPT/Claude/Gemini/Grok/Copilot).
-    if qtype == 1 && proxy_override.web_ai_enabled && is_web_ai_routed_domain(qname) {
-        if let Some(wip) = proxy_override.web_ai_proxy_ip {
-            return Some(build_synthetic_a_response(
-                raw_req,
-                q_end,
-                wip,
-                DNS_RESPONSE_CLIENT_TTL_SECS,
-            ));
-        }
-    }
     if proxy_override.direct_sni_only {
-        if qtype == 1 && is_target_domain(qname, proxy_override.web_ai_enabled) {
+        if qtype == 1 && is_target_domain(qname) {
             if let Some(ip) = proxy_override.proxy_ip {
                 return Some(build_synthetic_a_response(
                     raw_req,
@@ -2735,7 +2758,8 @@ async fn fetch_doh_upstream(
     if rcode == 0 && qtype == 1 {
         let ips = parse_a_records(&out);
         if !ips.is_empty() {
-            if ips.iter().all(|ip| is_invalid_proxy_ip(ip)) {
+            // Reject the entire answer if ANY A-record is private/loopback/sinkhole (prevents DNS rebinding).
+            if ips.iter().any(|ip| is_invalid_proxy_ip(ip)) {
                 return None;
             }
             let all_direct_google = ips.iter().all(|ip| is_google_direct_ip(ip));
@@ -2800,7 +2824,7 @@ const HOT_PREWARM_DOMAINS: &[&str] = &[
     "www.googleapis.com",
 ];
 
-/// Pre-warms the 4 hot domains concurrently (capped at 500ms) so first requests after thaw hit RAM in 0ms.
+/// Pre-warms hot Antigravity domains concurrently (capped at 500ms); skips OAuth if already served synthetically.
 async fn prewarm_hot_domains(
     cli: reqwest::Client,
     upstream: String,
@@ -2812,6 +2836,9 @@ async fn prewarm_hot_domains(
     }
     let mut set = JoinSet::new();
     for &dom in HOT_PREWARM_DOMAINS {
+        if proxy_override.oauth_proxy_ip.is_some() && is_oauth_proxied_domain(dom) {
+            continue;
+        }
         let c = cli.clone();
         let up = upstream.clone();
         let cache_c = cache.clone();
@@ -2831,31 +2858,29 @@ async fn prewarm_hot_domains(
     .await;
 }
 
-/// Pre-warms remaining unique TARGET_DOMAINS (+ hot Web AI apex domains when enabled) in background.
+/// Pre-warms remaining unique TARGET_DOMAINS in background (skips domains already answered synthetically at 0ms).
 fn spawn_prewarm_cache(
     cli: reqwest::Client,
     upstream: String,
     cache: DnsCache,
     proxy_override: RelayProxyOverride,
-    shutdown: Arc<Notify>,
+    mut stop_rx: watch::Receiver<bool>,
 ) {
     if proxy_override.direct_sni_only {
         return;
     }
-    const WEB_AI_PREWARM: &[&str] = &[
-        "chatgpt.com",
-        "claude.ai",
-        "notebooklm.google.com",
-        "grok.com",
-        "copilot.microsoft.com",
-    ];
     tokio::spawn(async move {
+        if *stop_rx.borrow() {
+            return;
+        }
         let mut seen: HashSet<String> = HOT_PREWARM_DOMAINS.iter().map(|s| s.to_string()).collect();
         let mut set = JoinSet::new();
-        let extra = if proxy_override.web_ai_enabled { WEB_AI_PREWARM } else { &[] };
-        for &dom in TARGET_DOMAINS.iter().chain(extra.iter()) {
+        for &dom in TARGET_DOMAINS {
             let clean = dom.trim_start_matches('.').to_lowercase();
             if clean.is_empty() || !seen.insert(clean.clone()) {
+                continue;
+            }
+            if proxy_override.oauth_proxy_ip.is_some() && is_oauth_proxied_domain(&clean) {
                 continue;
             }
             let c = cli.clone();
@@ -2870,8 +2895,12 @@ fn spawn_prewarm_cache(
                 }
             });
         }
+        if *stop_rx.borrow() {
+            set.abort_all();
+            return;
+        }
         tokio::select! {
-            _ = shutdown.notified() => {
+            _ = stop_rx.changed() => {
                 set.abort_all();
             }
             _ = async {
@@ -2902,8 +2931,7 @@ pub async fn start_doh_relay(
     }
     let socket = socket_opt.ok_or_else(|| "Порт 53 на 127.0.0.53-55 занят".to_string())?;
 
-    let shutdown = Arc::new(Notify::new());
-    let stop_rx = shutdown.clone();
+    let (shutdown_tx, mut stop_rx) = watch::channel(false);
     let upstream = upstream_url.clone();
     let upstream_host = extract_host(&upstream_url);
     let (hostname, port) = extract_host_and_port(&upstream_url);
@@ -2920,7 +2948,7 @@ pub async fn start_doh_relay(
 
     // Sole-owner UdpSocket pattern: replies travel through reply_tx -> socket drops in 0ms on shutdown!
     let (reply_tx, mut reply_rx) = mpsc::unbounded_channel::<(Vec<u8>, SocketAddr)>();
-    let child_shutdown = shutdown.clone();
+    let child_shutdown = stop_rx.clone();
     let cli_task = client.clone();
     let up_task = upstream.clone();
     let cache_task = cache.clone();
@@ -2930,17 +2958,39 @@ pub async fn start_doh_relay(
         let mut buf = [0u8; 4096];
         let mut workers = JoinSet::new();
         loop {
+            if *stop_rx.borrow() {
+                break;
+            }
             tokio::select! {
-                _ = stop_rx.notified() => break,
+                biased;
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        break;
+                    }
+                }
                 Some((pkt, peer)) = reply_rx.recv() => {
                     let _ = socket.send_to(&pkt, peer).await;
                 }
                 res = socket.recv_from(&mut buf) => {
-                    let Ok((len, peer)) = res else { continue };
+                    let (len, peer) = match res {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            // On Windows UDP, ICMP port-unreachable surfaces as WSAECONNRESET (10054) — harmless.
+                            if e.raw_os_error() != Some(10054) {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                            }
+                            continue;
+                        }
+                    };
                     if len < 12 {
                         continue;
                     }
                     while workers.try_join_next().is_some() {}
+                    if workers.len() >= 64 {
+                        let (_, _, q_end) = parse_question(&buf[..len]);
+                        let _ = reply_tx.send((build_servfail(&buf[..len], q_end), peer));
+                        continue;
+                    }
 
                     let req = buf[..len].to_vec();
                     let tx = reply_tx.clone();
@@ -2953,11 +3003,15 @@ pub async fn start_doh_relay(
                     let streak = fail_streak.clone();
                     let last_notif = last_fail_notify.clone();
                     let fail_tx = on_doh_fail.clone();
-                    let stop_child = child_shutdown.clone();
+                    let mut stop_child = child_shutdown.clone();
+                    let stop_swr = child_shutdown.clone();
                     workers.spawn(async move {
+                        if *stop_child.borrow() {
+                            return;
+                        }
                         tokio::select! {
-                            _ = stop_child.notified() => {}
-                            _ = handle_dns_packet(req, peer, tx, cli, up, host, c, rf, ov, streak, last_notif, fail_tx, stop_child.clone()) => {}
+                            _ = stop_child.changed() => {}
+                            _ = handle_dns_packet(req, peer, tx, cli, up, host, c, rf, ov, streak, last_notif, fail_tx, stop_swr) => {}
                         }
                     });
                 }
@@ -2967,10 +3021,21 @@ pub async fn start_doh_relay(
         drop(socket);
     });
 
+    // Construct handle BEFORE awaiting NRPT so cancellation or error always shuts down the UDP socket cleanly.
+    let primary_proxy_ip = proxy_override.proxy_ip;
+    let oauth_proxy_ip = proxy_override.oauth_proxy_ip;
+    let prewarm_stop = shutdown_tx.subscribe();
+    let handle = DohRelayHandle {
+        shutdown_tx,
+        task: Some(task),
+        bind_ip: chosen_ip.clone(),
+        primary_proxy_ip,
+        oauth_proxy_ip,
+    };
+
     // Run atomic NRPT update AND hot-domain pre-warm CONCURRENTLY (zero added latency -> 0ms cache hit on thaw!).
-    let ip_for_nrpt = chosen_ip.clone();
-    let web_ai_for_nrpt = proxy_override.web_ai_enabled;
-    let nrpt_fut = tokio::task::spawn_blocking(move || apply_nrpt_rules(&ip_for_nrpt, web_ai_for_nrpt));
+    let ip_for_nrpt = chosen_ip;
+    let nrpt_fut = tokio::task::spawn_blocking(move || apply_nrpt_rules(&ip_for_nrpt));
     let prewarm_fut = prewarm_hot_domains(
         client.clone(),
         upstream.clone(),
@@ -2978,21 +3043,20 @@ pub async fn start_doh_relay(
         proxy_override.clone(),
     );
     let (nrpt_join, _) = tokio::join!(nrpt_fut, prewarm_fut);
-    let nrpt_res = nrpt_join.map_err(|e| format!("NRPT task error: {}", e))?;
-
-    // Background pre-warm for remaining target domains.
-    spawn_prewarm_cache(client, upstream, cache, proxy_override, shutdown.clone());
-
-    let handle = DohRelayHandle {
-        shutdown,
-        task: Some(task),
-        bind_ip: chosen_ip,
+    let nrpt_res = match nrpt_join {
+        Ok(r) => r,
+        Err(e) => {
+            handle.stop().await;
+            return Err(format!("NRPT task error: {}", e));
+        }
     };
-
     if let Err(e) = nrpt_res {
         handle.stop().await;
         return Err(format!("Не удалось применить NRPT-правила: {}", e));
     }
+
+    // Background pre-warm for remaining target domains.
+    spawn_prewarm_cache(client, upstream, cache, proxy_override, prewarm_stop);
 
     Ok(handle)
 }
@@ -3011,7 +3075,7 @@ async fn handle_dns_packet(
     fail_streak: Arc<AtomicU32>,
     last_fail_notify: Arc<AtomicU64>,
     on_doh_fail: Option<UnboundedSender<String>>,
-    shutdown: Arc<Notify>,
+    stop_rx: watch::Receiver<bool>,
 ) {
     let (qname, qtype, q_end) = parse_question(&req);
     // Block AAAA (28) and HTTPS/SVCB (65) records so clients always connect over IPv4 without IPv6 blackholes.
@@ -3021,7 +3085,7 @@ async fn handle_dns_packet(
         return;
     }
 
-    // Fast 0ms split-proxy answers for OAuth & Web AI domains (no upstream DoH round-trip needed!).
+    // Fast 0ms split-proxy answers for OAuth domains.
     if qtype == 1 && is_oauth_proxied_domain(&qname) {
         if let Some(oip) = proxy_override.oauth_proxy_ip {
             let synth = build_synthetic_a_response(&req, q_end, oip, DNS_RESPONSE_CLIENT_TTL_SECS);
@@ -3029,17 +3093,10 @@ async fn handle_dns_packet(
             return;
         }
     }
-    if qtype == 1 && proxy_override.web_ai_enabled && is_web_ai_routed_domain(&qname) {
-        if let Some(wip) = proxy_override.web_ai_proxy_ip {
-            let synth = build_synthetic_a_response(&req, q_end, wip, DNS_RESPONSE_CLIENT_TTL_SECS);
-            let _ = reply_tx.send((synth, peer));
-            return;
-        }
-    }
 
     // Direct SNI-proxy fallback mode (0ms local answer when all DoH servers are blocked by ISP DPI).
     if proxy_override.direct_sni_only {
-        if qtype == 1 && is_target_domain(&qname, proxy_override.web_ai_enabled) {
+        if qtype == 1 && is_target_domain(&qname) {
             if let Some(ip) = proxy_override.proxy_ip {
                 let synth = build_synthetic_a_response(&req, q_end, ip, DNS_RESPONSE_CLIENT_TTL_SECS);
                 let _ = reply_tx.send((synth, peer));
@@ -3084,12 +3141,18 @@ async fn handle_dns_packet(
                         let streak_bg = fail_streak.clone();
                         let notif_bg = last_fail_notify.clone();
                         let fail_tx_bg = on_doh_fail.clone();
-                        let stop_bg = shutdown.clone();
+                        let mut stop_bg = stop_rx.clone();
                         tokio::spawn(async move {
+                            if *stop_bg.borrow() {
+                                rf_bg.write().await.remove(&key_bg);
+                                return;
+                            }
                             tokio::select! {
-                                _ = stop_bg.notified() => {}
+                                _ = stop_bg.changed() => {}
                                 res = fetch_doh_upstream(&cli_bg, &up_bg, &req_bg, &qname_bg, qtype, q_end, &ov_bg) => {
-                                    if let Some(fresh) = res {
+                                    if *stop_bg.borrow() {
+                                        // Relay already stopped — never trigger stale failover after shutdown.
+                                    } else if let Some(fresh) = res {
                                         streak_bg.store(0, Ordering::Relaxed);
                                         let _ = store_dns_cache(&cache_bg, key_bg.clone(), fresh, qtype).await;
                                     } else {
@@ -3187,5 +3250,14 @@ mod tests {
         assert!(is_invalid_proxy_ip("198.18.0.5"));
         assert!(!is_invalid_proxy_ip("191.217.212.117"));
         assert!(!is_invalid_proxy_ip("91.218.247.249"));
+
+        assert!(detect_web_ai_block_in_body("please visit google.com/sorry/index").is_some());
+        assert!(detect_web_ai_block_in_body("мы зарегистрировали подозрительный трафик").is_some());
+        assert!(detect_web_ai_block_in_body("sorry, you have been blocked by cloudflare").is_some());
+        assert!(detect_web_ai_block_in_body("<html><title>ChatGPT</title></html>").is_none());
+
+        let dup = "{\n  // comment\n  \"http.proxy\": \"http://127.0.0.1:53129\",\n  \"http.proxy\": \"http://127.0.0.1:53129\"\n}";
+        let cleaned = clean_proxy_in_jsonc(dup).expect("should clean all occurrences");
+        assert!(!cleaned.contains("53129"));
     }
 }

@@ -122,9 +122,11 @@ interface UiState {
   last_response_ms: number | null;
   patch_status: string;
   network_mode: string;
+  web_proxy_mode: string | null;
   active_dns: string | null;
   last_dns_error: string | null;
   last_auto_heal: string | null;
+  retry_prompt: string | null;
   detected_ag2_path: string | null;
   detected_ide_path: string | null;
   detected_cli_path: string | null;
@@ -241,7 +243,7 @@ function Toggle({ checked, onChange }: { checked: boolean; onChange: (next: bool
 function App() {
   const [page, setPage] = useState<Page>("overview");
   const [state, setState] = useState<UiState>({
-    app_version: "6.1.0",
+    app_version: "6.2.0",
     update_available: null,
     updating_app: false,
     running_task: false,
@@ -252,9 +254,11 @@ function App() {
     last_response_ms: null,
     patch_status: "Не проверено",
     network_mode: "Ожидание",
+    web_proxy_mode: null,
     active_dns: null,
     last_dns_error: null,
     last_auto_heal: null,
+    retry_prompt: null,
     detected_ag2_path: null,
     detected_ide_path: null,
     detected_cli_path: null,
@@ -291,6 +295,7 @@ function App() {
   const pendingSavesRef = useRef<number>(0);
   const focusedPathRef = useRef<EditionKey | null>(null);
   const lastSyncedPathsRef = useRef<Record<EditionKey, string>>({ ag2: "", ide: "", cli: "" });
+  const webAiProbeGenRef = useRef<number>(0);
 
   const errorTimerRef = useRef<number | null>(null);
   const savedTimerRef = useRef<number | null>(null);
@@ -343,26 +348,46 @@ function App() {
 
   useEffect(() => {
     if (!isTauriEnv()) return;
+    let cancelled = false;
+    let gotLiveUpdate = false;
+
     invoke<UiState>("get_state")
       .then((s) => {
-        lastSyncedPathsRef.current = {
-          ag2: s.config.ag2_path ?? "",
-          ide: s.config.ide_path ?? "",
-          cli: s.config.cli_path ?? "",
-        };
-        setPathDrafts({ ...lastSyncedPathsRef.current });
-        syncState(s, true);
+        if (cancelled) return;
+        if (!gotLiveUpdate && pendingSavesRef.current === 0) {
+          lastSyncedPathsRef.current = {
+            ag2: s.config.ag2_path ?? "",
+            ide: s.config.ide_path ?? "",
+            cli: s.config.cli_path ?? "",
+          };
+          setPathDrafts({ ...lastSyncedPathsRef.current });
+          syncState(s, true);
+        } else {
+          syncState(s, false);
+        }
       })
-      .catch(showError);
+      .catch((e) => {
+        if (!cancelled) showError(e);
+      });
 
-    const unlistenPromise = listen<UiState>("state-update", (e) => syncState(e.payload));
+    const unlistenPromise = listen<UiState>("state-update", (e) => {
+      if (cancelled) return;
+      gotLiveUpdate = true;
+      syncState(e.payload);
+    });
     return () => {
+      cancelled = true;
       unlistenPromise.then((u) => u());
       if (errorTimerRef.current) window.clearTimeout(errorTimerRef.current);
       if (savedTimerRef.current) window.clearTimeout(savedTimerRef.current);
       if (copiedTimerRef.current) window.clearTimeout(copiedTimerRef.current);
     };
   }, []);
+
+  useEffect(() => {
+    webAiProbeGenRef.current += 1;
+    setWebAiResults({});
+  }, [state.config.web_ai_enabled, state.web_proxy_mode, state.network_mode]);
 
   const minimizeWindow = () => {
     if (isTauriEnv()) getCurrentWindow().minimize().catch(() => {});
@@ -393,8 +418,9 @@ function App() {
     try {
       await invoke("launch_antigravity");
     } catch (e) {
-      setLaunchPending(false);
       showError(e);
+    } finally {
+      setLaunchPending(false);
     }
   };
 
@@ -404,8 +430,9 @@ function App() {
     try {
       await invoke("install_app_update");
     } catch (e) {
-      setUpdatingNow(false);
       showError(e);
+    } finally {
+      setUpdatingNow(false);
     }
   };
 
@@ -558,33 +585,48 @@ function App() {
       setDnsInput("");
       return;
     }
-    try {
-      const next = await invoke<UiState>("add_custom_dns", { url: trimmed });
-      syncState(next, true);
-      setDnsInput("");
-    } catch (e) {
-      setDnsError(String(e));
-    }
+    pendingSavesRef.current += 1;
+    configQueueRef.current = configQueueRef.current.then(async () => {
+      try {
+        const next = await invoke<UiState>("add_custom_dns", { url: trimmed });
+        pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
+        syncState(next, pendingSavesRef.current === 0);
+        setDnsInput("");
+      } catch (e) {
+        pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
+        setDnsError(String(e));
+      }
+    });
   };
 
   const removeDns = async (url: string) => {
     if (!isTauriEnv()) return;
-    try {
-      const next = await invoke<UiState>("remove_custom_dns", { url });
-      syncState(next, true);
-    } catch (e) {
-      showError(e);
-    }
+    pendingSavesRef.current += 1;
+    configQueueRef.current = configQueueRef.current.then(async () => {
+      try {
+        const next = await invoke<UiState>("remove_custom_dns", { url });
+        pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
+        syncState(next, pendingSavesRef.current === 0);
+      } catch (e) {
+        pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
+        showError(e);
+      }
+    });
   };
 
   const selectDns = async (url: string) => {
     if (!isTauriEnv()) return;
-    try {
-      const next = await invoke<UiState>("select_best_dns", { url });
-      syncState(next, true);
-    } catch (e) {
-      showError(e);
-    }
+    pendingSavesRef.current += 1;
+    configQueueRef.current = configQueueRef.current.then(async () => {
+      try {
+        const next = await invoke<UiState>("select_best_dns", { url });
+        pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
+        syncState(next, pendingSavesRef.current === 0);
+      } catch (e) {
+        pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
+        showError(e);
+      }
+    });
   };
 
   const clearLogs = async () => {
@@ -622,16 +664,18 @@ function App() {
 
   const checkWebAi = async () => {
     if (probingWebAi || !isTauriEnv()) return;
+    const gen = ++webAiProbeGenRef.current;
     setProbingWebAi(true);
     try {
       const list = await invoke<WebAiProbeItem[]>("check_web_ai_now");
+      if (webAiProbeGenRef.current !== gen) return;
       const next: Record<string, WebAiProbeItem> = {};
       for (const item of list) {
         next[item.id] = item;
       }
       setWebAiResults(next);
     } catch (e) {
-      showError(e);
+      if (webAiProbeGenRef.current === gen) showError(e);
     } finally {
       setProbingWebAi(false);
     }
@@ -658,6 +702,9 @@ function App() {
     state.network_mode.includes("Нужен VPN") ||
     state.network_mode.includes("недоступны") ||
     state.network_mode.includes("заблокированы");
+
+  const vpnActive = state.network_mode.startsWith("VPN");
+  const vpnClean = vpnActive && !hasNetError;
 
   const patchTone =
     state.patch_status === "Применены"
@@ -791,10 +838,12 @@ function App() {
                   {id === "antigravity" && !hasLaunchTarget && <span className="dot warn" title="Выберите редакцию Antigravity" />}
                   {id === "webai" &&
                     state.config.web_ai_enabled &&
-                    (state.network_mode.startsWith("VPN") ||
-                      (state.config.smart_dns_enabled && !hasNetError && Boolean(state.active_dns))) && (
-                      <span className="dot ok" title="Обход Веб-ИИ активен" />
+                    (vpnClean || Boolean(state.web_proxy_mode)) && (
+                      <span className="dot ok" title={state.web_proxy_mode ?? "Обход Веб-ИИ активен"} />
                     )}
+                  {id === "webai" && state.config.web_ai_enabled && vpnActive && hasNetError && (
+                    <span className="dot err" title={state.network_mode} />
+                  )}
                   {id === "dns" && hasNetError && <span className="dot err" title={state.last_dns_error ?? state.network_mode} />}
                   {id === "logs" && state.logs.length > 0 && <span className="navCount">{state.logs.length}</span>}
                 </button>
@@ -953,21 +1002,19 @@ function App() {
                     <span className="kvKey">Веб-ИИ</span>
                     <span
                       className={`kvVal ${
-                        state.network_mode.startsWith("VPN")
-                          ? "ok"
-                          : state.config.smart_dns_enabled && !hasNetError && state.active_dns
+                        vpnActive && hasNetError
+                          ? "err"
+                          : vpnClean || state.web_proxy_mode
                           ? "ok"
                           : "muted"
                       }`}
-                      title="ChatGPT, Claude, Gemini, NotebookLM, Grok, Copilot — при проблемах отключите Secure DNS (DoH) в браузере"
+                      title="ChatGPT, Claude, Gemini, NotebookLM, Grok, Copilot — работает через WARP MASQUE + системный PAC"
                     >
-                      {state.network_mode.startsWith("VPN")
+                      {vpnActive && hasNetError
+                        ? "Утечка VPN"
+                        : vpnClean
                         ? "Через VPN"
-                        : !state.config.smart_dns_enabled
-                        ? "Smart DNS откл."
-                        : state.active_dns
-                        ? "ChatGPT · Claude · Gemini · Grok+"
-                        : "Ожидание DNS"}
+                        : state.web_proxy_mode ?? "Запуск..."}
                     </span>
                   </div>
                 )}
@@ -998,6 +1045,11 @@ function App() {
                   <IconGlobe size={12} />
                   <span>{state.last_dns_error}</span>
                 </button>
+              ) : state.retry_prompt ? (
+                <div className="retryHint" title={state.retry_prompt}>
+                  <IconSparkles size={12} />
+                  <span>{state.retry_prompt}</span>
+                </div>
               ) : (
                 state.last_auto_heal && (
                   <div className="healNote" title={state.last_auto_heal}>
@@ -1118,6 +1170,11 @@ function App() {
               <div className="viewHeader">
                 <span className="viewTitle">Веб-ИИ</span>
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                  {state.web_proxy_mode && !vpnActive && (
+                    <span className="viewMeta ok" title="Активный транспорт для Веб-ИИ">
+                      {state.web_proxy_mode}
+                    </span>
+                  )}
                   <button
                     type="button"
                     className="btnSecondary"
@@ -1136,17 +1193,9 @@ function App() {
                 </div>
               </div>
 
-              {state.config.web_ai_enabled && !state.config.smart_dns_enabled && !state.network_mode.startsWith("VPN") && (
+              {state.config.web_ai_enabled && vpnActive && hasNetError && (
                 <div className="webAiNotice">
-                  <span>Для работы Веб-ИИ без VPN нужен Smart DNS</span>
-                  <button
-                    type="button"
-                    className="btnSecondary"
-                    style={{ height: 22, padding: "0 8px", fontSize: 10.5 }}
-                    onClick={() => patchConfig({ smart_dns_enabled: true })}
-                  >
-                    Включить
-                  </button>
+                  <span>Утечка VPN (RU/BY) — смените сервер VPN</span>
                 </div>
               )}
 
@@ -1155,12 +1204,13 @@ function App() {
                   {WEB_AI_SERVICES.map((svc) => {
                     const probe = webAiResults[svc.id];
                     const routeReady =
-                      state.network_mode.startsWith("VPN") ||
-                      (state.config.web_ai_enabled && state.config.smart_dns_enabled && !hasNetError && Boolean(state.active_dns));
+                      vpnClean || (state.config.web_ai_enabled && Boolean(state.web_proxy_mode));
                     const dotTone = probe
                       ? probe.ok
                         ? "ok"
                         : "err"
+                      : vpnActive && hasNetError
+                      ? "err"
                       : routeReady
                       ? "ok"
                       : "";
@@ -1186,8 +1236,10 @@ function App() {
                               </span>
                             )
                           ) : (
-                            <span className={`webAiStat ${routeReady ? "ok" : "muted"}`}>
-                              {state.network_mode.startsWith("VPN")
+                            <span className={`webAiStat ${vpnActive && hasNetError ? "err" : routeReady ? "ok" : "muted"}`}>
+                              {vpnActive && hasNetError
+                                ? "Утечка VPN"
+                                : vpnClean
                                 ? "VPN"
                                 : !state.config.web_ai_enabled
                                 ? "Выкл"
@@ -1207,9 +1259,9 @@ function App() {
               <div className="agFooter">
                 <span
                   className="webAiHint"
-                  title="Если сайт не открывается в Chrome, Edge или Яндекс.Браузере — отключите «Безопасный DNS (DoH)» в настройках браузера, чтобы он использовал системный DNS Windows."
+                  title="Веб-ИИ маршрутизируются через Cloudflare WARP MASQUE + системный PAC — Безопасный DNS (DoH) в браузере отключать не нужно, а игры и обычные сайты идут напрямую."
                 >
-                  Если сайт не открывается — отключите «Безопасный DNS (DoH)» в браузере
+                  WARP MASQUE + PAC · Безопасный DNS (DoH) в браузере можно не отключать
                 </span>
               </div>
             </div>
