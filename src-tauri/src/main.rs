@@ -245,19 +245,29 @@ struct TrayMenuItems {
     quit: MenuItem<tauri::Wry>,
 }
 
-fn apply_tray_language(items: &TrayMenuItems, is_en: bool) {
-    if is_en {
-        let _ = items.show.set_text("Open LunaPatcher");
-        let _ = items.launch.set_text("Launch Antigravity");
-        let _ = items.launch_codex.set_text("Launch Codex");
-        let _ = items.rotate_node.set_text("Switch node");
-        let _ = items.quit.set_text("Exit (clean NRPT/PAC)");
-    } else {
-        let _ = items.show.set_text("Открыть LunaPatcher");
-        let _ = items.launch.set_text("Запустить Antigravity");
-        let _ = items.launch_codex.set_text("Запустить Codex");
-        let _ = items.rotate_node.set_text("Сменить узел");
-        let _ = items.quit.set_text("Выход (очистить NRPT)");
+fn apply_tray_language(items: &TrayMenuItems, language: &str) {
+    match language {
+        "zh" => {
+            let _ = items.show.set_text("打开 LunaPatcher");
+            let _ = items.launch.set_text("启动 Antigravity");
+            let _ = items.launch_codex.set_text("启动 Codex");
+            let _ = items.rotate_node.set_text("切换节点");
+            let _ = items.quit.set_text("退出（清理 NRPT/PAC）");
+        }
+        "ru" => {
+            let _ = items.show.set_text("Открыть LunaPatcher");
+            let _ = items.launch.set_text("Запустить Antigravity");
+            let _ = items.launch_codex.set_text("Запустить Codex");
+            let _ = items.rotate_node.set_text("Сменить узел");
+            let _ = items.quit.set_text("Выход (очистить NRPT)");
+        }
+        _ => {
+            let _ = items.show.set_text("Open LunaPatcher");
+            let _ = items.launch.set_text("Launch Antigravity");
+            let _ = items.launch_codex.set_text("Launch Codex");
+            let _ = items.rotate_node.set_text("Switch node");
+            let _ = items.quit.set_text("Exit (clean NRPT/PAC)");
+        }
     }
 }
 
@@ -5084,7 +5094,7 @@ async fn update_config(app: AppHandle, shared: State<'_, AppState>, mut new_cfg:
     if !matches!(new_cfg.ag_transport.as_str(), "warp" | "smart_dns") {
         new_cfg.ag_transport = "warp".into();
     }
-    if !matches!(new_cfg.language.as_str(), "auto" | "en" | "ru") {
+    if !matches!(new_cfg.language.as_str(), "auto" | "en" | "ru" | "zh") {
         new_cfg.language = "auto".into();
     }
     let mut validated_fleet: Vec<String> = Vec::new();
@@ -5227,7 +5237,7 @@ async fn update_config(app: AppHandle, shared: State<'_, AppState>, mut new_cfg:
     let is_en_now = eff_lang == "en";
     shared.is_en.store(is_en_now, Ordering::Relaxed);
     if let Some(items) = shared.tray_items.get() {
-        apply_tray_language(items, is_en_now);
+        apply_tray_language(items, eff_lang);
     }
 
     shared
@@ -5663,32 +5673,32 @@ fn main() {
     tauri::Builder::default()
         .manage(shared)
         .setup(move |app| {
-            let tray_en = shared_for_setup.is_en.load(Ordering::Relaxed);
+            let tray_lang = init_eff_lang;
             let show_i = MenuItem::with_id(
                 app,
                 "show",
-                if tray_en { "Open LunaPatcher" } else { "Открыть LunaPatcher" },
+                match tray_lang { "zh" => "打开 LunaPatcher", "ru" => "Открыть LunaPatcher", _ => "Open LunaPatcher" },
                 true,
                 None::<&str>,
             )?;
             let launch_i = MenuItem::with_id(
                 app,
                 "launch",
-                if tray_en { "Launch Antigravity" } else { "Запустить Antigravity" },
+                match tray_lang { "zh" => "启动 Antigravity", "ru" => "Запустить Antigravity", _ => "Launch Antigravity" },
                 true,
                 None::<&str>,
             )?;
             let launch_codex_i = MenuItem::with_id(
                 app,
                 "launch_codex",
-                if tray_en { "Launch Codex" } else { "Запустить Codex" },
+                match tray_lang { "zh" => "启动 Codex", "ru" => "Запустить Codex", _ => "Launch Codex" },
                 true,
                 None::<&str>,
             )?;
             let rotate_i = MenuItem::with_id(
                 app,
                 "rotate_node",
-                if tray_en { "Switch node" } else { "Сменить узел" },
+                match tray_lang { "zh" => "切换节点", "ru" => "Сменить узел", _ => "Switch node" },
                 true,
                 None::<&str>,
             )?;
@@ -5696,7 +5706,7 @@ fn main() {
             let quit_i = MenuItem::with_id(
                 app,
                 "quit",
-                if tray_en { "Exit (clean NRPT/PAC)" } else { "Выход (очистить NRPT)" },
+                match tray_lang { "zh" => "退出（清理 NRPT/PAC）", "ru" => "Выход (очистить NRPT)", _ => "Exit (clean NRPT/PAC)" },
                 true,
                 None::<&str>,
             )?;

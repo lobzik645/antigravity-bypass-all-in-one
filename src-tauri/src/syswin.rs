@@ -122,11 +122,14 @@ extern "system" {
 
 const MUI_LANGUAGE_NAME: u32 = 0x0000_0008;
 const LANG_RUSSIAN_PRIMARY: u16 = 0x0019;
+const LANG_CHINESE_PRIMARY: u16 = 0x0004;
 
 fn classify_ui_lang_tag(tag: &str) -> &'static str {
     let low = tag.trim().to_ascii_lowercase();
     if low == "ru" || low.starts_with("ru-") || low.starts_with("ru_") {
         "ru"
+    } else if low == "zh" || low.starts_with("zh-cn") || low.starts_with("zh-hans") || low.starts_with("zh-sg") {
+        "zh"
     } else {
         "en"
     }
@@ -167,6 +170,8 @@ pub fn detect_system_language() -> &'static str {
         let primary = GetUserDefaultUILanguage() & 0x03FF;
         if primary == LANG_RUSSIAN_PRIMARY {
             "ru"
+        } else if primary == LANG_CHINESE_PRIMARY {
+            "zh"
         } else {
             "en"
         }
@@ -176,13 +181,12 @@ pub fn detect_system_language() -> &'static str {
 pub fn resolve_effective_language(configured: &str, detected: &str) -> &'static str {
     match configured {
         "ru" => "ru",
+        "zh" => "zh",
         "en" => "en",
-        _ => {
-            if detected == "ru" {
-                "ru"
-            } else {
-                "en"
-            }
+        _ => match detected {
+            "ru" => "ru",
+            "zh" => "zh",
+            _ => "en",
         }
     }
 }
@@ -788,7 +792,10 @@ mod tests {
         assert_eq!(classify_ui_lang_tag("de-DE"), "en");
         assert_eq!(classify_ui_lang_tag("fr-FR"), "en");
         assert_eq!(classify_ui_lang_tag("ja-JP"), "en");
-        assert_eq!(classify_ui_lang_tag("zh-Hans-CN"), "en");
+        assert_eq!(classify_ui_lang_tag("zh-Hans-CN"), "zh");
+        assert_eq!(classify_ui_lang_tag("zh-CN"), "zh");
+        assert_eq!(classify_ui_lang_tag("zh-SG"), "zh");
+        assert_eq!(classify_ui_lang_tag("zh-TW"), "en");
         assert_eq!(classify_ui_lang_tag("pt-BR"), "en");
         assert_eq!(classify_ui_lang_tag("uk-UA"), "en");
         assert_eq!(classify_ui_lang_tag(""), "en");
@@ -799,7 +806,9 @@ mod tests {
 
         assert_eq!(resolve_effective_language("auto", "en"), "en");
         assert_eq!(resolve_effective_language("auto", "ru"), "ru");
+        assert_eq!(resolve_effective_language("auto", "zh"), "zh");
         assert_eq!(resolve_effective_language("en", "ru"), "en");
         assert_eq!(resolve_effective_language("ru", "en"), "ru");
+        assert_eq!(resolve_effective_language("zh", "ru"), "zh");
     }
 }

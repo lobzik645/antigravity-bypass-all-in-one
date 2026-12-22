@@ -2420,6 +2420,7 @@ function App() {
                         { id: "auto", label: t.langAuto(detectedLang), tip: t.settingLangSub },
                         { id: "en", label: "EN", tip: "English" },
                         { id: "ru", label: "RU", tip: "Русский" },
+                        { id: "zh", label: "中文", tip: "简体中文" },
                       ] as { id: LangSetting; label: string; tip: string }[]
                     ).map((opt) => (
                       <button
