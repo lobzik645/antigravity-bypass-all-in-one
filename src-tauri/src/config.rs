@@ -60,7 +60,7 @@ pub struct AppConfig {
     #[serde(default = "default_ag_transport")]
     pub ag_transport: String, // "warp" (WARP MASQUE + fallback Smart DNS) | "smart_dns"
     #[serde(default = "default_language")]
-    pub language: String, // "auto" | "en" | "ru"
+    pub language: String, // "auto" | "en" | "ru" | "zh"
     #[serde(default)]
     pub custom_proxy_url: Option<String>,
     #[serde(default)]
@@ -260,7 +260,7 @@ impl AppConfig {
                 if !matches!(cfg.ag_transport.as_str(), "warp" | "smart_dns") {
                     cfg.ag_transport = default_ag_transport();
                 }
-                if !matches!(cfg.language.as_str(), "auto" | "en" | "ru") {
+                if !matches!(cfg.language.as_str(), "auto" | "en" | "ru" | "zh") {
                     cfg.language = default_language();
                 }
                 cfg.sync_custom_proxy_fields();

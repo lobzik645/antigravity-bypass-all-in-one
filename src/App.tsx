@@ -367,7 +367,7 @@ function App() {
   };
   const initialBrowserLang = detectBrowserLang();
   const [state, setState] = useState<UiState>({
-    app_version: "6.4.0",
+    app_version: "6.4.1",
     detected_language: initialBrowserLang,
     effective_language: initialBrowserLang,
     update_available: null,
@@ -2420,6 +2420,7 @@ function App() {
                         { id: "auto", label: t.langAuto(detectedLang), tip: t.settingLangSub },
                         { id: "en", label: "EN", tip: "English" },
                         { id: "ru", label: "RU", tip: "Русский" },
+                        { id: "zh", label: "中文", tip: "简体中文" },
                       ] as { id: LangSetting; label: string; tip: string }[]
                     ).map((opt) => (
                       <button

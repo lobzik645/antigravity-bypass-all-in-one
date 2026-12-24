@@ -31,8 +31,9 @@ use network::{
 use webproxy::{
     apply_system_pac, kill_orphaned_usque, parse_custom_proxy, probe_antigravity_node_health,
     probe_antigravity_pool, probe_codex_node_health, probe_codex_pool, probe_custom_proxies,
-    probe_gemini_route_health, probe_web_proxy_routes, remove_system_pac, split_bulk_proxy_input,
-    start_web_proxy, CustomProxy, CustomProxyProbeItem, WebProxyHandle, WebProxyRoutes,
+    probe_gemini_route_health, probe_warp_port_alive, probe_web_proxy_routes, remove_system_pac,
+    split_bulk_proxy_input, start_web_proxy, CustomProxy, CustomProxyProbeItem, WebProxyHandle,
+    WebProxyRoutes,
 };
 use patcher::{
     any_binary_needs_repatch, detect_running_clients, ensure_patches_with_paths,
@@ -245,19 +246,29 @@ struct TrayMenuItems {
     quit: MenuItem<tauri::Wry>,
 }
 
-fn apply_tray_language(items: &TrayMenuItems, is_en: bool) {
-    if is_en {
-        let _ = items.show.set_text("Open LunaPatcher");
-        let _ = items.launch.set_text("Launch Antigravity");
-        let _ = items.launch_codex.set_text("Launch Codex");
-        let _ = items.rotate_node.set_text("Switch node");
-        let _ = items.quit.set_text("Exit (clean NRPT/PAC)");
-    } else {
-        let _ = items.show.set_text("Открыть LunaPatcher");
-        let _ = items.launch.set_text("Запустить Antigravity");
-        let _ = items.launch_codex.set_text("Запустить Codex");
-        let _ = items.rotate_node.set_text("Сменить узел");
-        let _ = items.quit.set_text("Выход (очистить NRPT)");
+fn apply_tray_language(items: &TrayMenuItems, language: &str) {
+    match language {
+        "zh" => {
+            let _ = items.show.set_text("打开 LunaPatcher");
+            let _ = items.launch.set_text("启动 Antigravity");
+            let _ = items.launch_codex.set_text("启动 Codex");
+            let _ = items.rotate_node.set_text("切换节点");
+            let _ = items.quit.set_text("退出（清理 NRPT/PAC）");
+        }
+        "ru" => {
+            let _ = items.show.set_text("Открыть LunaPatcher");
+            let _ = items.launch.set_text("Запустить Antigravity");
+            let _ = items.launch_codex.set_text("Запустить Codex");
+            let _ = items.rotate_node.set_text("Сменить узел");
+            let _ = items.quit.set_text("Выход (очистить NRPT)");
+        }
+        _ => {
+            let _ = items.show.set_text("Open LunaPatcher");
+            let _ = items.launch.set_text("Launch Antigravity");
+            let _ = items.launch_codex.set_text("Launch Codex");
+            let _ = items.rotate_node.set_text("Switch node");
+            let _ = items.quit.set_text("Exit (clean NRPT/PAC)");
+        }
     }
 }
 
@@ -698,8 +709,7 @@ fn relay_override_from_probe(
     RelayProxyOverride {
         proxy_ip,
         oauth_proxy_ip: if rewrite_oauth_direct { proxy_ip } else { None },
-        rewrite_ai_direct: proxy_ip.is_some()
-            && (direct_sni_only || probe.sni_ai_rewrite || probe.ai_full_coverage),
+        rewrite_ai_direct: proxy_ip.is_some() && (direct_sni_only || probe.sni_ai_rewrite),
         rewrite_oauth_direct,
         direct_sni_only,
         http1_only: probe.http1_only,
@@ -1056,6 +1066,7 @@ fn scan_ag_logs_for_errors(
                 let mut buf = vec![0u8; to_read];
                 if let Ok(n) = f.read(&mut buf) {
                     let text = String::from_utf8_lossy(&buf[..n]);
+                    let mut stream_drop_hits: u32 = 0;
                     for line in text.lines() {
                         if line.contains("127.0.0.1:53129")
                             && (line.contains("connectex")
@@ -1095,6 +1106,18 @@ fn scan_ag_logs_for_errors(
                                 || line.contains("tls: handshake failure"))
                         {
                             record("tls_timeout");
+                        }
+                        // Catch SNI nodes that silently kill long SSE streams every ~30s ("Model unavailable, retrying...")
+                        if line.contains("stream reading error: unexpected EOF")
+                            || (!is_noise_tls
+                                && is_critical_ai_host
+                                && (line.contains("forcibly closed by the remote host")
+                                    || line.contains("aborted by the software in your host machine")))
+                        {
+                            stream_drop_hits = stream_drop_hits.saturating_add(1);
+                            if stream_drop_hits >= 2 {
+                                record("tls_timeout");
+                            }
                         }
                         if line.contains("ineligible")
                             && !line.contains("aicode")
@@ -3265,7 +3288,7 @@ async fn watchdog_loop(app: AppHandle, shared: AppState) {
                                 Some((
                                     wp.proxy_port,
                                     wp.probe_secret().to_string(),
-                                    wp.warp_port.is_some(),
+                                    wp.warp_port,
                                     cur,
                                     pool,
                                 ))
@@ -3274,12 +3297,34 @@ async fn watchdog_loop(app: AppHandle, shared: AppState) {
                             None
                         }
                     };
-                    if let Some((port, secret, has_warp, cur_target, cur_pool)) = ag_check_ctx {
+                    if let Some((port, secret, warp_port_opt, cur_target, cur_pool)) = ag_check_ctx {
+                        let has_warp = warp_port_opt.is_some();
                         if has_basic_internet().await
                             && probe_antigravity_node_health(port, &secret, cur_target)
                                 .await
                                 .is_none()
                         {
+                            // First verify `usque` itself did not become a zombie tunnel (alive PID but dead UDP).
+                            let warp_dead = if cur_target.via_warp {
+                                if let Some(wp) = warp_port_opt {
+                                    !probe_warp_port_alive(wp).await
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            if warp_dead {
+                                {
+                                    let mut g = shared.inner.lock().await;
+                                    push_log(&mut g, "[WARP] Фоновая проверка: MASQUE-туннель перестал отвечать — переподключение...");
+                                    emit_state(&app, &g.state);
+                                }
+                                stop_web_proxy_async(Some(&app), &shared).await;
+                                sync_web_proxy(&app, &shared).await;
+                                let _ = setup_network_route(&app, &shared, false, false, None, true).await;
+                                continue;
+                            }
                             // Active WARP node degraded or got geo-400'd: silently rotate to healthy backup or re-probe pool!
                             let mut banned = HashSet::new();
                             banned.insert(cur_target.ip);
@@ -5084,7 +5129,7 @@ async fn update_config(app: AppHandle, shared: State<'_, AppState>, mut new_cfg:
     if !matches!(new_cfg.ag_transport.as_str(), "warp" | "smart_dns") {
         new_cfg.ag_transport = "warp".into();
     }
-    if !matches!(new_cfg.language.as_str(), "auto" | "en" | "ru") {
+    if !matches!(new_cfg.language.as_str(), "auto" | "en" | "ru" | "zh") {
         new_cfg.language = "auto".into();
     }
     let mut validated_fleet: Vec<String> = Vec::new();
@@ -5224,10 +5269,10 @@ async fn update_config(app: AppHandle, shared: State<'_, AppState>, mut new_cfg:
     }
 
     let eff_lang = resolve_effective_language(&cfg_to_save.language, shared.detected_lang);
-    let is_en_now = eff_lang == "en";
+    let is_en_now = eff_lang != "ru";
     shared.is_en.store(is_en_now, Ordering::Relaxed);
     if let Some(items) = shared.tray_items.get() {
-        apply_tray_language(items, is_en_now);
+        apply_tray_language(items, eff_lang);
     }
 
     shared
@@ -5542,7 +5587,7 @@ fn main() {
     let cfg = AppConfig::load();
     let detected_lang = detect_system_language();
     let init_eff_lang = resolve_effective_language(&cfg.language, detected_lang);
-    let init_is_en = init_eff_lang == "en";
+    let init_is_en = init_eff_lang != "ru";
     let disk_meta_cache = load_meta_cache();
     let auto_on_boot = cfg.auto_patch_and_launch;
     let init_minimize = cfg.minimize_to_tray;
@@ -5663,32 +5708,48 @@ fn main() {
     tauri::Builder::default()
         .manage(shared)
         .setup(move |app| {
-            let tray_en = shared_for_setup.is_en.load(Ordering::Relaxed);
+            let tray_lang = init_eff_lang;
             let show_i = MenuItem::with_id(
                 app,
                 "show",
-                if tray_en { "Open LunaPatcher" } else { "Открыть LunaPatcher" },
+                match tray_lang {
+                    "zh" => "打开 LunaPatcher",
+                    "ru" => "Открыть LunaPatcher",
+                    _ => "Open LunaPatcher",
+                },
                 true,
                 None::<&str>,
             )?;
             let launch_i = MenuItem::with_id(
                 app,
                 "launch",
-                if tray_en { "Launch Antigravity" } else { "Запустить Antigravity" },
+                match tray_lang {
+                    "zh" => "启动 Antigravity",
+                    "ru" => "Запустить Antigravity",
+                    _ => "Launch Antigravity",
+                },
                 true,
                 None::<&str>,
             )?;
             let launch_codex_i = MenuItem::with_id(
                 app,
                 "launch_codex",
-                if tray_en { "Launch Codex" } else { "Запустить Codex" },
+                match tray_lang {
+                    "zh" => "启动 Codex",
+                    "ru" => "Запустить Codex",
+                    _ => "Launch Codex",
+                },
                 true,
                 None::<&str>,
             )?;
             let rotate_i = MenuItem::with_id(
                 app,
                 "rotate_node",
-                if tray_en { "Switch node" } else { "Сменить узел" },
+                match tray_lang {
+                    "zh" => "切换节点",
+                    "ru" => "Сменить узел",
+                    _ => "Switch node",
+                },
                 true,
                 None::<&str>,
             )?;
@@ -5696,7 +5757,11 @@ fn main() {
             let quit_i = MenuItem::with_id(
                 app,
                 "quit",
-                if tray_en { "Exit (clean NRPT/PAC)" } else { "Выход (очистить NRPT)" },
+                match tray_lang {
+                    "zh" => "退出（清理 NRPT/PAC）",
+                    "ru" => "Выход (очистить NRPT)",
+                    _ => "Exit (clean NRPT/PAC)",
+                },
                 true,
                 None::<&str>,
             )?;

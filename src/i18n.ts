@@ -1,20 +1,23 @@
-export type Lang = "en" | "ru";
-export type LangSetting = "auto" | "en" | "ru";
+export type Lang = "en" | "ru" | "zh";
+export type LangSetting = "auto" | "en" | "ru" | "zh";
 
 /** Fallback browser detection used only on the very first paint before Tauri `get_state` resolves. */
 export function detectBrowserLang(): Lang {
   if (typeof navigator === "undefined") return "en";
   const primary = (navigator.languages?.[0] || navigator.language || "en").trim().toLowerCase();
-  return primary === "ru" || primary.startsWith("ru-") || primary.startsWith("ru_") ? "ru" : "en";
+  if (primary === "ru" || primary.startsWith("ru-") || primary.startsWith("ru_")) return "ru";
+  if (primary === "zh" || primary.startsWith("zh-cn") || primary.startsWith("zh-hans") || primary.startsWith("zh-sg")) return "zh";
+  return "en";
 }
 
 export function resolveLang(setting: LangSetting | undefined, detected: Lang): Lang {
   if (setting === "ru") return "ru";
+  if (setting === "zh") return "zh";
   if (setting === "en") return "en";
   return detected;
 }
 
-export const STRINGS = {
+const BASE_STRINGS = {
   en: {
     // Navigation & chrome
     navOverview: "Overview",
@@ -410,6 +413,36 @@ export const STRINGS = {
     logsEmpty: "Журнал пуст",
   },
 } as const;
+
+const ZH_STRINGS = {
+  navOverview: "概览", navWebAi: "网页 AI", navDns: "智能 DNS", navPatches: "补丁", navSettings: "设置", navLogs: "日志",
+  minimize: "最小化", close: "关闭", minimizeToTrayTip: "最小化到托盘", collapseSidebar: "收起侧边栏", expandSidebar: "展开侧边栏",
+  selectModeAria: "选择模式", sideLaunching: "启动中", sideActive: "运行中", sideIdle: "空闲", connectingCore: "正在连接 LunaPatcher 核心…", saved: "已保存",
+  chooseCodexTip: "选择 Codex 客户端", chooseAgTip: "选择 Antigravity 版本", webAiActiveTip: "网页 AI 绕行已启用",
+  status: "状态", sectionStatus: "状态", running: "运行中…", restart: "重启", launch: "启动", updating: "正在更新…",
+  updateTo: (v: string) => `更新到 v${v}`, updateTip: (tag: string) => `GitHub 上有新版本 ${tag}，点击自动更新`, updateTipShort: (tag: string) => `GitHub 上有新版本 ${tag}`,
+  notSelected: "未选择", notRunning: "未运行", okRunning: "正常 · 运行中", waiting: "空闲", noResponse: "无响应", waitingResponse: "等待响应…", readyToCheck: "就绪",
+  msUnit: "毫秒", vpnLeak: "VPN 泄漏", vpnLeakBanner: "VPN 泄漏（RU/BY）— 请切换 VPN 服务器", viaVpn: "通过 VPN", starting: "正在启动…",
+  chooseAgFirst: "请先选择 Antigravity 版本", agRunningTitle: "Antigravity 正在运行", readyWith: (t: string) => `就绪 · ${t}`, noAgSelected: "未选择 Antigravity",
+  chooseAgBtn: "选择 Antigravity", chooseAgBtnTip: "在“Antigravity”标签中选择 2.0、IDE 或 CLI", repairDns: "修复 DNS", repairing: "正在修复…", repairDnsTip: "重置 NRPT 和 DNS 缓存，检查 Dnscache 并重新选择 DoH",
+  lastAiResponse: "最近 AI 响应", languageServer: "语言服务器", active: "已启用", stopped: "已停止", patches: "补丁", networkDns: "网络 / DNS", webAi: "网页 AI", webAiSummaryTip: "ChatGPT、Claude、Gemini、NotebookLM、Grok、Copilot — 通过 WARP MASQUE 和系统 PAC 转发", system: "系统", systemOkTip: "Dnscache 正常 · 53 端口正常 · 已找到 Antigravity",
+  chooseCodexFirst: "请先选择 Codex 客户端", codexRunningTitle: "Codex 正在运行", noCodexSelected: "未选择 Codex 客户端", chooseCodexBtn: "选择 Codex", chooseCodexBtnTip: "在“Codex”标签中选择 Desktop、CLI 或 IDE",
+  openaiApiResponse: "OpenAI API 响应", transport: "传输方式", startOnLaunch: "启动时运行", codexProxy: "Codex 代理", directVpn: "直连（VPN）", clients: "客户端", binaryPatch: "二进制补丁", notRequired: "无需处理",
+  autoFind: (exe: string) => `自动检测 ${exe}`, found: "已找到", notFound: "未找到", notAutoFoundTip: "未能自动检测", browse: "浏览", browseFileTip: (title: string) => `选择 ${title} 可执行文件`, resetToAutoTip: "重置为自动检测",
+  enableAgHint: "请先启用上方的 2.0、IDE 或 CLI，以使用启动和打补丁功能", launchAfterPatch: (t: string) => `打补丁后启动：${t}`, toLaunch: "前往启动", enableCodexHint: "请先启用上方的 Desktop、CLI 或 IDE，以通过绕行启动 Codex", launchViaBypass: (t: string) => `通过绕行启动：${t}`,
+  activeWebAiTransportTip: "当前网页 AI 传输方式", checkNow: "检查", testing: "正在测试…", checkWebAiTip: "立即测试全部 6 个网页 AI 服务的 HTTPS 连接", openInBrowser: (url: string) => `在浏览器中打开 ${url}`, off: "关闭", webAiFooterHint: "WARP MASQUE + PAC · 可继续启用浏览器安全 DNS（DoH）",
+  webAiFooterTip: "网页 AI 域名通过 Cloudflare WARP MASQUE 和系统 PAC 转发，无需关闭浏览器安全 DNS（DoH）；游戏和普通网站仍直连。",
+  agTransportAria: "Antigravity 传输方式", warpTip: "WARP MASQUE（不使用 NRPT，自动回退到智能 DNS）", smartDnsTip: "传统智能 DNS（DoH + NRPT）", warpBestLabel: "WARP MASQUE · 自动回退：智能 DNS", smartDnsBestLabel: "首选智能 DNS 服务器", autoPickOnLaunch: "启动时自动选择", repairShort: "修复", repairBtnTip: "启动 Dnscache、重置 NRPT/缓存/代理、清除旧连接并用引导 IP 重新检测",
+  rotateNodeShort: "节点", rotatingNode: "正在切换…", rotateNodeTip: "无需重启 IDE，即时切换到下一个可用 WARP 节点或智能 DNS 服务器", regionBtn: "区域", checkingRegion: "正在检查…", regionBtnTip: "通过当前网络检查 Google AI、Gemini 和 Codex 的实际区域访问情况",
+  proxyFleetTitle: (n: number) => `自定义代理列表（${n}）`, addProxyTip: "添加一个或粘贴 SOCKS5 / HTTP 代理列表（自动切换，失败时回退到 WARP）", makePrimaryTip: "设为首选代理", customProxyPlaceholder: "粘贴一个或多个：socks5://host:port, http://host:port", customProxyFormatErr: "格式：socks5://host:port 或 http://user:password@host:port",
+  probeProxiesBtn: "测速", probingProxies: "正在测试…", probeProxiesTip: "测试所有自定义代理的 Google AI 访问和延迟（自动选择最快节点）", dismissTip: "关闭", applyCustomProxyTip: "改用自己的 SOCKS5 / HTTP 代理，而非公共 SNI 节点", clearCustomProxyTip: "停用自定义代理（恢复 WARP MASQUE）", urlMustStartHttps: "URL 必须以 https:// 开头", addBtnTip: "添加", customServers: "自定义", selectBtnTip: "选择", deleteBtnTip: "删除", resultsCount: (ok: number, total: number) => `结果（${ok}/${total}）`, dnsEmptyHint: "点击“检查”或“修复”（内置 12 个已验证的智能 DNS 服务器）。",
+  patchesAndProxy: "补丁与代理", patchDesc: "修补 language_server*.exe 和 agy.exe（ineligible → inexigible + 二进制补丁），创建 .orig 备份，并清理过期的 127.0.0.1:53129 代理设置。", applying: "正在应用…", applyAndClean: "应用并清理 53129", selectBtn: "选择", lockNoticeAg: "请在“Antigravity”标签中选择 2.0、IDE 或 CLI。", components: "组件", binaries: "二进制文件", signature: "签名", backup: "备份", backupAuto: "*.orig（自动）", proxyCleanup: "清理代理", autoRepatch: "自动重新打补丁", disabled: "关闭",
+  checkUpdatesTip: "检查 GitHub Releases 是否有新版本", checking: "正在检查…", availableVersion: (v: string) => `可更新到 v${v}`, settingLangTitle: "界面语言", settingLangSub: "根据 Windows 显示语言自动检测", langAuto: (code: string) => `自动（${code.toUpperCase()}）`,
+  settingAutostartTitle: "随 Windows 启动", settingAutostartSub: "任务计划程序（不弹出 UAC 提示）", settingAutoLaunchTitle: "启动时自动打补丁并运行", settingAutoLaunchSub: "打开时启动已选择的 Antigravity 客户端", settingTrayTitle: "最小化到托盘", settingTraySub: "仅在点击 × 关闭窗口时生效", settingMtuTitle: "自动 MTU（VPN TUN）", settingMtuSub: "修复 TLS 握手超时", settingAutoHealTitle: "自动修复（看门狗）", settingAutoHealSub: "监控 53129 代理、TLS 和更新", settingFreezeTitle: "网络切换时冻结", settingFreezeSub: "VPN / DNS 切换时暂停并清理旧连接", testBtn: "测试", testFreezeTip: "预览冻结覆盖层和通知", settingNotifyTitle: "Windows 通知", settingNotifySub: "错误、VPN 切换和自动修复时通知", settingWslTitle: "WSL2 兼容性", settingWslSub: "配置 .wslconfig（镜像网络 + autoProxy）",
+  logsTitle: (n: number) => `日志（${n}）`, copied: "已复制", copy: "复制", reportBtn: "报告", reportCopied: "报告已复制", reportBtnTip: "复制脱敏诊断报告（版本、路由、健康状态和最近日志）以供支持排查", clear: "清空", logsEmpty: "日志为空",
+} as const;
+
+export const STRINGS = { ...BASE_STRINGS, zh: { ...BASE_STRINGS.en, ...ZH_STRINGS } } as const;
 
 const EXACT_BACKEND_EN: Record<string, string> = {
   "Ожидание": "Idle",

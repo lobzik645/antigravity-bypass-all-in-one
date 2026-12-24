@@ -124,21 +124,20 @@ pub fn active_nrpt_domains() -> &'static [&'static str] {
 /// last-resort Direct SNI fallback when ALL DoH endpoints are blocked/throttled by ISP DPI.
 /// Every candidate is verified live with Google's region-eligibility check before selection!
 pub const FALLBACK_SNI_PROXY_IPS: &[&str] = &[
-    "109.120.187.249", // RU-entry -> foreign egress (dns.magicdns.ru, Gemini 200 OK CLEAN + NotebookLM + Stitch + Flow + Cursor)
-    "152.228.98.30",   // FR/EU (cf.dns-ai.ru)
-    "194.110.174.114", // EU (sync.bezmezhau.com)
-    "144.31.159.214",  // DE (free.pereval.top)
-    "143.20.64.55",    // EU (dns.bezmezhau.com)
-    "188.130.251.99",  // RU-entry -> foreign egress (tamaev-gifts.xyz)
-    "31.58.216.201",   // NL (bezmezhau)
+    "144.31.159.185",  // DE (pereval): daily+aicode+gemini OK
+    "31.58.216.201",   // NL (bezmezhau): daily+aicode+gemini OK
+    "144.31.159.214",  // DE (free.pereval.top): daily+aicode+gemini OK
+    "144.31.159.229",  // DE (free.pereval.top): daily+aicode+gemini OK
+    "143.20.64.55",    // NL (dns.bezmezhau.com): daily+aicode+gemini OK
+    "188.130.251.99",  // DE (RU-entry foreign-egress): daily+aicode+gemini OK
+    "109.120.187.249", // FI (dns.magicdns.ru): daily+aicode+gemini+NotebookLM+Stitch OK
+    "46.183.16.7",     // NL (sync.bezmezhau.com): daily+aicode+gemini OK
+    "179.254.186.80",  // US (dagami): daily+aicode+gemini OK
+    "91.218.247.249",  // US (luma.dagami.ru): daily+aicode+gemini OK
     "191.217.212.117", // NL (wlrus)
-    "91.218.247.249",  // RU-entry -> foreign egress (luma.dagami.ru)
-    "46.183.16.27",    // NL (sync.bezmezhau)
-    "31.31.207.68",    // RU-entry -> foreign egress (d.webshiftvpn.ru)
-    "147.45.157.50",   // RU-entry -> foreign egress (dns.zapret.moe)
-    "179.254.166.174", // DE (cf-gateway)
-    "179.254.186.80",  // US (dagami)
-    "144.31.159.185",  // DE (pereval)
+    "31.31.207.68",    // NL (RU-entry foreign-egress)
+    "152.228.98.30",   // BE/EU (cf.dns-ai.ru)
+    "147.45.157.50",   // RU-entry foreign-egress backup
 ];
 
 /// Only enforce non-Google-direct-IP check on the primary AI gate domain in the live relay;
@@ -1575,8 +1574,9 @@ fn known_proxy_country(ip: &str) -> Option<&'static str> {
         "91.218.247.249" | "31.31.207.68" | "185.4.64.180" | "147.45.157.50" | "188.130.251.99" => Some("RU"),
         // Live-verified non-RU Smart DNS proxies
         "179.254.186.80" => Some("US"),
-        "144.31.159.185" | "179.254.166.174" => Some("DE"),
+        "144.31.159.185" | "144.31.159.214" | "144.31.159.229" | "179.254.166.174" => Some("DE"),
         "191.217.212.117" | "31.58.216.201" | "143.20.64.55" | "46.183.16.27" | "46.183.16.7" => Some("NL"),
+        "109.120.187.249" => Some("FI"),
         _ => None,
     }
 }
@@ -1646,26 +1646,42 @@ async fn verify_ai_coverage_via_doh(
     let (hostname, port) = extract_host_and_port(url);
     let override_ip = bootstrap_ip.and_then(|s| s.parse::<IpAddr>().ok());
     let cli = build_doh_client_ext(2000, override_ip.map(|ip| (hostname.as_str(), ip, port)), http1_only);
-    let q_ccpa = build_a_query("cloudcode-pa.googleapis.com");
+    let q_daily = build_a_query("daily-cloudcode-pa.googleapis.com");
     let q_aicode = build_a_query("aicode.googleapis.com");
-    let (r_ccpa, r_aicode) = tokio::join!(
-        send_doh_query(&cli, url, &q_ccpa),
+    let (r_daily, r_aicode) = tokio::join!(
+        send_doh_query(&cli, url, &q_daily),
         send_doh_query(&cli, url, &q_aicode)
     );
-    let is_proxied = |res: Result<Vec<u8>, String>| -> bool {
-        res.ok()
-            .map(|b| {
-                parse_a_records(&b)
-                    .iter()
-                    .any(|ip| !is_invalid_proxy_ip(ip) && !is_google_direct_ip(ip))
-            })
-            .unwrap_or(false)
+    let first_proxied_ip = |res: Result<Vec<u8>, String>| -> Option<String> {
+        res.ok().and_then(|b| {
+            parse_a_records(&b)
+                .into_iter()
+                .find(|ip| !is_invalid_proxy_ip(ip) && !is_google_direct_ip(ip))
+        })
     };
-    if is_proxied(r_ccpa) && is_proxied(r_aicode) {
-        return (true, false);
+    let daily_ip = first_proxied_ip(r_daily);
+    let aicode_ip = first_proxied_ip(r_aicode);
+
+    // Verify that the ACTUAL IPs returned by DoH for `daily-cloudcode-pa` and `aicode` actually work over HTTPS
+    // (providers like sync.bezmezhau.com can return a healthy IP for generativelanguage while splitting
+    // daily-cloudcode-pa / aicode onto dead or RU-rejected IPs!).
+    if let (Some(dip), Some(aip)) = (daily_ip.as_deref(), aicode_ip.as_deref()) {
+        let same_as_main = dip == proxy_ip && aip == proxy_ip;
+        let (daily_ok, aicode_ok) = tokio::join!(
+            probe_sni_on_ip(dip, "daily-cloudcode-pa.googleapis.com", "/", false),
+            probe_sni_on_ip(aip, "aicode.googleapis.com", "/v1alpha:fetchConfig", true)
+        );
+        if daily_ok.is_some() && aicode_ok.is_some() {
+            return (true, same_as_main);
+        }
     }
-    // Upstream DoH omitted aicode or cloudcode-pa -> check if the SNI proxy IP itself handles aicode.googleapis.com!
-    if probe_sni_on_ip(proxy_ip, "aicode.googleapis.com", "/", false).await.is_some() {
+    // Upstream DoH omitted or returned broken/direct-Google IPs for daily-cloudcode-pa / aicode ->
+    // test our verified `proxy_ip` directly for BOTH and rewrite all AI domains to `proxy_ip`!
+    let (p_daily, p_aicode) = tokio::join!(
+        probe_sni_on_ip(proxy_ip, "daily-cloudcode-pa.googleapis.com", "/", false),
+        probe_sni_on_ip(proxy_ip, "aicode.googleapis.com", "/v1alpha:fetchConfig", true)
+    );
+    if p_daily.is_some() && p_aicode.is_some() {
         return (true, true);
     }
     (false, false)
@@ -1755,17 +1771,35 @@ async fn check_google_geo_via_ip(ip_str: &str) -> GoogleGeoCheck {
         .no_proxy()
         .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
         .resolve("generativelanguage.googleapis.com", SocketAddr::new(ip, 443))
+        .resolve("chatgpt.com", SocketAddr::new(ip, 443))
         .connect_timeout(Duration::from_millis(2200))
         .timeout(Duration::from_millis(3200))
         .build()
     else {
         return GoogleGeoCheck::Unknown;
     };
-    let Ok(resp) = client
-        .get("https://generativelanguage.googleapis.com/v1beta/models?key=LUNAPATCHER_GEO_CHECK")
-        .send()
-        .await
-    else {
+    let (gl_res, tr_res) = tokio::join!(
+        client
+            .get("https://generativelanguage.googleapis.com/v1beta/models?key=LUNAPATCHER_GEO_CHECK")
+            .send(),
+        client.get("https://chatgpt.com/cdn-cgi/trace").send()
+    );
+    // Check real egress country from Cloudflare trace FIRST (Google's GET /v1beta/models now returns
+    // API_KEY_INVALID even from RU IPs, so trace catches RU/BY-egress nodes reliably).
+    if let Ok(tr) = tr_res {
+        if let Ok(raw) = read_body_capped(tr, 8192).await {
+            let txt = String::from_utf8_lossy(&raw);
+            for line in txt.lines() {
+                if let Some(cc) = line.strip_prefix("loc=") {
+                    if is_geo_blocked_country(cc.trim()) {
+                        return GoogleGeoCheck::GeoBlocked;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    let Ok(resp) = gl_res else {
         return GoogleGeoCheck::Unknown;
     };
     let Ok(raw) = read_body_capped(resp, 65536).await else {
@@ -2846,6 +2880,16 @@ async fn fetch_doh_upstream(
                 raw_req,
                 q_end,
                 oip,
+                DNS_RESPONSE_CLIENT_TTL_SECS,
+            ));
+        }
+    }
+    if qtype == 1 && proxy_override.rewrite_ai_direct && is_ai_proxied_domain(qname) {
+        if let Some(ip) = proxy_override.proxy_ip {
+            return Some(build_synthetic_a_response(
+                raw_req,
+                q_end,
+                ip,
                 DNS_RESPONSE_CLIENT_TTL_SECS,
             ));
         }

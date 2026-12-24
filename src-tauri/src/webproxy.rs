@@ -9,7 +9,7 @@ use std::os::windows::io::AsRawSocket;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
@@ -30,6 +30,16 @@ const MAX_CONCURRENT_CONNS: usize = 128;
 const TUNNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 
 const WARP_ENDPOINTS: &[&str] = &["162.159.198.1", "162.159.198.2"];
+const WARP_MASQUE_PORTS: &[(u16, bool)] = &[
+    (443, false),
+    (1701, false),
+    (2408, false),
+    (500, false),
+    (4500, false),
+    (443, true), // HTTP/2 over TCP+TLS fallback if ISP blocks all QUIC/UDP ports
+];
+static LAST_GOOD_WARP_PORT: AtomicU16 = AtomicU16::new(0);
+static LAST_GOOD_WARP_H2: AtomicBool = AtomicBool::new(false);
 
 /// Global Google Frontend Anycast IPv4s that serve `oauth2.googleapis.com`, `www.googleapis.com`,
 /// `jetski-webchannel.googleapis.com`, and `speech.googleapis.com` directly over WARP MASQUE
@@ -44,19 +54,19 @@ const WARP_DNS_CACHE_TTL: Duration = Duration::from_secs(600);
 /// Foreign SNI-proxy egress pool used behind WARP MASQUE (and direct+ClientHello-split fallback).
 /// Behind WARP MASQUE, RU ISP DPI never sees the SNI or target IP, unlocking DE/US/NL nodes cleanly!
 pub const PROXY_POOL_IPS: &[&str] = &[
-    "109.120.187.249", // RU-entry foreign-egress (dns.magicdns.ru): Gemini 200 OK CLEAN + NotebookLM + Stitch + Flow + Cursor + ChatGPT
-    "152.228.98.30",   // FR/EU (cf.dns-ai.ru)
-    "194.110.174.114", // EU (sync.bezmezhau.com)
-    "144.31.159.214",  // DE (free.pereval.top)
-    "143.20.64.55",    // EU (dns.bezmezhau.com)
-    "91.218.247.249",  // luma.dagami: ChatGPT + Copilot + Antigravity
-    "46.183.16.27",    // NL (sync.bezmezhau)
-    "144.31.159.185",  // DE (pereval)
-    "31.58.216.201",   // NL (bezmezhau)
-    "191.217.212.117", // NL (wlrus)
-    "179.254.186.80",  // US (dagami)
-    "188.130.251.99",  // RU-entry foreign-egress backup
-    "31.31.207.68",    // RU-entry foreign-egress backup
+    "144.31.159.185",  // DE (pereval): 380ms, daily+aicode+gemini OK
+    "31.58.216.201",   // NL (bezmezhau): 382ms, daily+aicode+gemini OK
+    "144.31.159.214",  // DE (free.pereval.top): 600ms, daily+aicode+gemini OK
+    "144.31.159.229",  // DE (free.pereval.top): 683ms, daily+aicode+gemini OK
+    "188.130.251.99",  // DE (RU-entry foreign-egress): 724ms, daily+aicode+gemini OK
+    "143.20.64.55",    // NL (dns.bezmezhau.com): 868ms, daily+aicode+gemini OK
+    "46.183.16.7",     // NL (sync.bezmezhau.com): 938ms, daily+aicode+gemini OK
+    "179.254.186.80",  // US (dagami): 1201ms, daily+aicode+gemini OK
+    "109.120.187.249", // FI (dns.magicdns.ru): daily+aicode+gemini+NotebookLM+Stitch OK
+    "91.218.247.249",  // US (luma.dagami.ru): daily+aicode+gemini+ChatGPT OK
+    "152.228.98.30",   // BE/EU (cf.dns-ai.ru): Web AI / Gemini backup
+    "191.217.212.117", // NL (wlrus): Web AI / Gemini backup
+    "31.31.207.68",    // NL (RU-entry foreign-egress): Web AI backup
 ];
 
 const GEMINI_DOMAINS: &[&str] = &[
@@ -1285,6 +1295,17 @@ fn is_openai_codex_host(host: &str) -> bool {
         || host_matches(&clean, "chatgpt-team.site")
 }
 
+/// Live L4 check that `usque` on `warp_port` actually tunnels TCP over MASQUE (catches zombie UDP sessions).
+pub async fn probe_warp_port_alive(warp_port: u16) -> bool {
+    tokio::time::timeout(
+        Duration::from_millis(3200),
+        connect_via_warp(warp_port, Ipv4Addr::new(1, 1, 1, 1), 443),
+    )
+    .await
+    .map(|r| r.is_ok())
+    .unwrap_or(false)
+}
+
 async fn connect_via_warp(warp_port: u16, target_ip: Ipv4Addr, target_port: u16) -> Result<TcpStream, String> {
     connect_via_warp_host(warp_port, &target_ip.to_string(), target_port).await
 }
@@ -1989,8 +2010,28 @@ async fn probe_antigravity_via_local_proxy(
     if !(body.contains("API_KEY_INVALID") || body.contains("INVALID_ARGUMENT")) {
         return None;
     }
-    // Also verify `aicode.googleapis.com` is proxied and not geo-rejected (prevents 403 Detected location: RU).
-    if let Ok(ai_resp) = client.get("https://aicode.googleapis.com/").send().await {
+    // Verify real egress country via Cloudflare trace (Google's GET /v1beta/models now returns
+    // API_KEY_INVALID even from RU IPs, so trace catches RU/BY-egress nodes reliably).
+    if let Ok(tr) = client.get("https://chatgpt.com/cdn-cgi/trace").send().await {
+        if let Ok(txt) = tr.text().await {
+            for line in txt.lines() {
+                if let Some(cc) = line.strip_prefix("loc=") {
+                    let up = cc.trim().to_ascii_uppercase();
+                    if matches!(up.as_str(), "RU" | "BY" | "CN" | "IR" | "KP" | "SY" | "CU" | "VE") {
+                        return None;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    // Also verify `aicode.googleapis.com/v1alpha:fetchConfig` is proxied and not geo-rejected
+    // (root `/` returns 404 even on broken/RU nodes; `/v1alpha:fetchConfig` catches real failures).
+    if let Ok(ai_resp) = client
+        .get("https://aicode.googleapis.com/v1alpha:fetchConfig")
+        .send()
+        .await
+    {
         let code = ai_resp.status().as_u16();
         let ai_body = ai_resp.text().await.unwrap_or_default();
         if ai_body.contains("Detected location: RU")
@@ -1999,7 +2040,7 @@ async fn probe_antigravity_via_local_proxy(
         {
             return None;
         }
-        if !matches!(code, 200..=299 | 401 | 404) {
+        if !matches!(code, 200..=299 | 401 | 403 | 404) {
             return None;
         }
     } else {
@@ -3011,6 +3052,160 @@ pub async fn probe_web_proxy_routes(
     routes
 }
 
+struct TempUsqueGuard(Option<Child>);
+
+impl TempUsqueGuard {
+    fn take(&mut self) -> Option<Child> {
+        self.0.take()
+    }
+    fn is_alive(&mut self) -> bool {
+        self.0
+            .as_mut()
+            .map(|c| matches!(c.try_wait(), Ok(None)))
+            .unwrap_or(false)
+    }
+}
+
+impl Drop for TempUsqueGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+async fn try_usque_candidate(
+    usque_exe: PathBuf,
+    cfg_path: PathBuf,
+    connect_port: u16,
+    http2: bool,
+) -> Option<(Child, u16, u16, bool)> {
+    let wp = find_free_loopback_port()?;
+    let mode = if http2 { "http-proxy" } else { "l4-http-proxy" };
+    let mut cmd = Command::new(&usque_exe);
+    cmd.args(["-c"]).arg(&cfg_path).arg(mode);
+    if http2 {
+        cmd.arg("--http2");
+    }
+    cmd.args([
+        "-b",
+        "127.0.0.1",
+        "-p",
+        &wp.to_string(),
+        "-P",
+        &connect_port.to_string(),
+        "-k",
+        "15s",
+        "-d",
+        "1.1.1.1",
+        "-d",
+        "8.8.8.8",
+        "-d",
+        "9.9.9.9",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .creation_flags(CREATE_NO_WINDOW);
+
+    let child = cmd.spawn().ok()?;
+    let mut guard = TempUsqueGuard(Some(child));
+
+    // Wait briefly for local HTTP proxy listener to open.
+    let mut listening = false;
+    for _ in 0..15 {
+        if !guard.is_alive() {
+            return None;
+        }
+        if tokio::time::timeout(Duration::from_millis(120), TcpStream::connect(("127.0.0.1", wp)))
+            .await
+            .map(|r| r.is_ok())
+            .unwrap_or(false)
+        {
+            listening = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    if !listening || !guard.is_alive() {
+        return None;
+    }
+
+    // REAL tunnel verification: prove MASQUE handshake succeeded and actually tunnels TCP to 1.1.1.1:443!
+    // (`usque` opens its local TCP port even when ISP blocks UDP:443, so listening alone is not enough.)
+    let verified = tokio::time::timeout(
+        Duration::from_millis(2800),
+        connect_via_warp(wp, Ipv4Addr::new(1, 1, 1, 1), 443),
+    )
+    .await
+    .map(|r| r.is_ok())
+    .unwrap_or(false);
+
+    if verified && guard.is_alive() {
+        let child = guard.take()?;
+        Some((child, wp, connect_port, http2))
+    } else {
+        None
+    }
+}
+
+/// Starts `usque` on a live-verified MASQUE port (auto-bypassing ISP UDP:443 blocks via 1701/2408/500/4500/H2).
+async fn start_verified_usque(usque_exe: &Path, cfg_path: &Path) -> Option<(Child, u16, u16, bool)> {
+    let cached_port = LAST_GOOD_WARP_PORT.load(Ordering::Relaxed);
+    let cached_h2 = LAST_GOOD_WARP_H2.load(Ordering::Relaxed);
+    let first = if cached_port != 0 {
+        (cached_port, cached_h2)
+    } else {
+        WARP_MASQUE_PORTS[0]
+    };
+
+    // Fast path: try known-good (or default 443) port first (~300-600ms when unblocked).
+    if let Some(win) = try_usque_candidate(
+        usque_exe.to_path_buf(),
+        cfg_path.to_path_buf(),
+        first.0,
+        first.1,
+    )
+    .await
+    {
+        LAST_GOOD_WARP_PORT.store(win.2, Ordering::Relaxed);
+        LAST_GOOD_WARP_H2.store(win.3, Ordering::Relaxed);
+        return Some(win);
+    }
+
+    // Parallel race across remaining MASQUE ports (1701, 2408, 500, 4500, HTTP/2 fallback).
+    let mut set = JoinSet::new();
+    for &(port, h2) in WARP_MASQUE_PORTS {
+        if (port, h2) == first {
+            continue;
+        }
+        let exe_c = usque_exe.to_path_buf();
+        let cfg_c = cfg_path.to_path_buf();
+        set.spawn(async move { try_usque_candidate(exe_c, cfg_c, port, h2).await });
+    }
+    let winner = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(res) = set.join_next().await {
+            if let Ok(Some(win)) = res {
+                return Some(win);
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten();
+    set.abort_all();
+    // Wait briefly so aborted tasks run TempUsqueGuard::drop and kill losing children cleanly.
+    while set.join_next().await.is_some() {}
+
+    if let Some(ref win) = winner {
+        LAST_GOOD_WARP_PORT.store(win.2, Ordering::Relaxed);
+        LAST_GOOD_WARP_H2.store(win.3, Ordering::Relaxed);
+    }
+    winner
+}
+
 /// Starts local WARP MASQUE (`usque l4-http-proxy`) + Rust HTTP CONNECT/PAC proxy, probes routes, and applies Windows PAC.
 pub async fn start_web_proxy(
     resource_dir: Option<PathBuf>,
@@ -3030,7 +3225,7 @@ pub async fn start_web_proxy(
     // Start bundled `usque.exe` directly from its install/resource dir (never copy to user-writable %APPDATA%).
     let mut warp_port: Option<u16> = None;
     let usque = Arc::new(UsqueChild::new(None));
-    let mut warp_note = String::new();
+    let warp_note: String;
 
     if let Some(usque_exe) = find_usque_binary(resource_dir.as_deref()) {
         let ep = pick_reachable_warp_endpoint().await;
@@ -3040,58 +3235,20 @@ pub async fn start_web_proxy(
             .unwrap_or_else(|e| Err(e.to_string()));
         match cfg_res {
             Ok(cfg_path) => {
-                if let Some(wp) = find_free_loopback_port() {
-                    let child_res = Command::new(&usque_exe)
-                        .args(["-c"])
-                        .arg(&cfg_path)
-                        .args([
-                            "l4-http-proxy",
-                            "-b",
-                            "127.0.0.1",
-                            "-p",
-                            &wp.to_string(),
-                            "-d",
-                            "1.1.1.1",
-                            "-d",
-                            "8.8.8.8",
-                            "-d",
-                            "9.9.9.9",
-                        ])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .spawn();
-                    if let Ok(child) = child_res {
-                        if let Ok(mut g) = usque.0.lock() {
-                            *g = Some(child);
-                        }
-                        let mut listening = false;
-                        for _ in 0..25 {
-                            if !usque.is_alive() {
-                                break;
-                            }
-                            let ok = tokio::time::timeout(
-                                Duration::from_millis(150),
-                                TcpStream::connect(("127.0.0.1", wp)),
-                            )
-                            .await
-                            .map(|r| r.is_ok())
-                            .unwrap_or(false);
-                            if ok {
-                                listening = true;
-                                break;
-                            }
-                            tokio::time::sleep(Duration::from_millis(100)).await;
-                        }
-                        if listening && usque.is_alive() {
-                            warp_port = Some(wp);
-                            warp_note = format!("WARP MASQUE ({})", ep);
-                        } else {
-                            usque.kill();
-                            warp_note = "WARP не ответил — резерв DPI-Split".into();
-                        }
+                if let Some((child, wp, connect_port, is_h2)) =
+                    start_verified_usque(&usque_exe, &cfg_path).await
+                {
+                    if let Ok(mut g) = usque.0.lock() {
+                        *g = Some(child);
                     }
+                    warp_port = Some(wp);
+                    warp_note = if is_h2 {
+                        format!("WARP H2 ({}:{})", ep, connect_port)
+                    } else {
+                        format!("WARP MASQUE ({}:{})", ep, connect_port)
+                    };
+                } else {
+                    warp_note = "WARP не ответил (все порты заблокированы) — резерв DPI-Split".into();
                 }
             }
             Err(e) => {
