@@ -56,6 +56,7 @@ fn default_language() -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
+    #[serde(default = "default_true")]
     pub smart_dns_enabled: bool,
     #[serde(default = "default_ag_transport")]
     pub ag_transport: String, // "warp" (WARP MASQUE + fallback Smart DNS) | "smart_dns"
@@ -67,18 +68,25 @@ pub struct AppConfig {
     pub custom_proxy_urls: Vec<String>,
     #[serde(default = "default_true")]
     pub web_ai_enabled: bool,
+    #[serde(default)]
     pub best_doh_url: Option<String>,
     #[serde(default)]
     pub best_doh_bootstrap_ip: Option<String>,
     #[serde(default)]
     pub cached_sni_proxy_ips: Vec<String>,
+    #[serde(default)]
     pub custom_doh_urls: Vec<String>,
+    #[serde(default)]
     pub auto_start_windows: bool,
+    #[serde(default)]
     pub auto_patch_and_launch: bool,
+    #[serde(default = "default_true")]
     pub minimize_to_tray: bool,
+    #[serde(default = "default_true")]
     pub auto_mtu: bool,
     #[serde(default = "default_mtu")]
     pub vpn_mtu: u32,
+    #[serde(default = "default_true")]
     pub auto_heal: bool,
     #[serde(default = "default_true")]
     pub freeze_on_network_change: bool,
@@ -293,7 +301,7 @@ impl AppConfig {
 }
 
 pub fn normalize_cache_key(path: &std::path::Path) -> String {
-    path.to_string_lossy().to_lowercase()
+    path.to_string_lossy().replace('/', "\\").to_lowercase()
 }
 
 pub fn load_meta_cache() -> HashMap<String, String> {
@@ -304,10 +312,13 @@ pub fn load_meta_cache() -> HashMap<String, String> {
     let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&raw) else {
         return HashMap::new();
     };
-    // Normalize keys to lowercase and prune paths that no longer exist on disk.
+    // Normalize keys (`/` -> `\`, lowercase) and prune UNC or missing paths.
     map.into_iter()
-        .filter(|(k, _)| PathBuf::from(k).exists())
-        .map(|(k, v)| (k.to_lowercase(), v))
+        .filter(|(k, _)| {
+            let t = k.trim();
+            !t.starts_with(r"\\") && !t.starts_with("//") && PathBuf::from(t).exists()
+        })
+        .map(|(k, v)| (k.replace('/', "\\").to_lowercase(), v))
         .collect()
 }
 
@@ -370,37 +381,134 @@ pub fn set_windows_autostart(enabled: bool) -> Result<(), String> {
             ));
         }
     } else {
-        let _ = Command::new(&schtasks)
+        let out = Command::new(&schtasks)
             .args(["/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"])
             .creation_flags(CREATE_NO_WINDOW)
-            .output();
+            .output()
+            .map_err(|e| format!("Не удалось запустить schtasks: {}", e))?;
+        if !out.status.success() {
+            // Confirm whether the task still exists (locale-independent check vs "not found").
+            let still_exists = Command::new(&schtasks)
+                .args(["/Query", "/TN", AUTOSTART_TASK_NAME])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map(|q| q.status.success())
+                .unwrap_or(false);
+            if still_exists {
+                let code = out.status.code().unwrap_or(-1);
+                return Err(format!(
+                    "Ошибка удаления задачи автозапуска Windows (код {})",
+                    code
+                ));
+            }
+        }
     }
 
     Ok(())
 }
 
-fn merge_wslconfig(existing: &str, enable: bool) -> String {
-    let mut lines: Vec<String> = existing.lines().map(|l| l.to_string()).collect();
-    if !enable {
-        let mut out: Vec<String> = Vec::with_capacity(lines.len());
-        let mut skip_marked = false;
-        for line in lines {
-            let trimmed = line.trim();
-            if trimmed == "# LunaPatcher WSL2" {
-                skip_marked = true;
-                continue;
-            }
-            if skip_marked
-                && (trimmed.eq_ignore_ascii_case("networkingMode=mirrored")
-                    || trimmed.eq_ignore_ascii_case("dnsTunneling=true")
-                    || trimmed.eq_ignore_ascii_case("autoProxy=true"))
-            {
-                continue;
-            }
-            skip_marked = false;
-            out.push(line);
+const WSL_MARKER: &str = "# LunaPatcher WSL2";
+const WSL_PREV_PREFIX: &str = "# LunaPatcher prev: ";
+
+fn decode_text_with_bom(bytes: &[u8]) -> Result<String, String> {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        if !bytes.len().is_multiple_of(2) {
+            return Err("Некорректный UTF-16 LE файл .wslconfig".into());
         }
-        return out.join("\r\n");
+        let u16s: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        String::from_utf16(&u16s).map_err(|_| "Некорректный UTF-16 LE в .wslconfig".into())
+    } else if bytes.starts_with(&[0xFE, 0xFF]) {
+        if !bytes.len().is_multiple_of(2) {
+            return Err("Некорректный UTF-16 BE файл .wslconfig".into());
+        }
+        let u16s: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_be_bytes(c))
+            .collect();
+        String::from_utf16(&u16s).map_err(|_| "Некорректный UTF-16 BE в .wslconfig".into())
+    } else {
+        let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+        String::from_utf8(slice.to_vec()).map_err(|_| "Неподдерживаемая кодировка .wslconfig".into())
+    }
+}
+
+fn strip_empty_wsl2_header(lines: Vec<String>) -> Vec<String> {
+    let mut out = lines;
+    let mut i = 0;
+    while i < out.len() {
+        if out[i].trim().eq_ignore_ascii_case("[wsl2]") {
+            let mut j = i + 1;
+            let mut has_body = false;
+            while j < out.len() {
+                let t = out[j].trim();
+                if t.starts_with('[') && t.ends_with(']') {
+                    break;
+                }
+                if !t.is_empty() {
+                    has_body = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !has_body {
+                out.drain(i..j);
+                continue;
+            }
+        }
+        i += 1;
+    }
+    while out.first().map(|l| l.trim().is_empty()).unwrap_or(false) {
+        out.remove(0);
+    }
+    while out.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
+        out.pop();
+    }
+    out
+}
+
+fn merge_wslconfig(existing: &str, enable: bool) -> String {
+    let clean = existing.trim_start_matches('\u{FEFF}');
+    let mut lines: Vec<String> = clean.lines().map(|l| l.to_string()).collect();
+
+    // Always strip previous LunaPatcher block & restore prior user values first so enable/disable are idempotent.
+    let mut base: Vec<String> = Vec::with_capacity(lines.len());
+    let mut skip_marked = false;
+    for line in lines.drain(..) {
+        let trimmed = line.trim();
+        if trimmed == WSL_MARKER {
+            skip_marked = true;
+            continue;
+        }
+        if let Some(restored) = trimmed.strip_prefix(WSL_PREV_PREFIX) {
+            base.push(restored.to_string());
+            continue;
+        }
+        if skip_marked
+            && (trimmed.eq_ignore_ascii_case("networkingMode=mirrored")
+                || trimmed.eq_ignore_ascii_case("dnsTunneling=true")
+                || trimmed.eq_ignore_ascii_case("autoProxy=true"))
+        {
+            continue;
+        }
+        skip_marked = false;
+        base.push(line);
+    }
+
+    if !enable {
+        let pruned = strip_empty_wsl2_header(base);
+        if pruned.is_empty() {
+            return String::new();
+        }
+        let mut out = pruned.join("\r\n");
+        out.push_str("\r\n");
+        return out;
     }
 
     let wanted = [
@@ -410,62 +518,60 @@ fn merge_wslconfig(existing: &str, enable: bool) -> String {
     ];
     let mut in_wsl2 = false;
     let mut wsl2_idx: Option<usize> = None;
-    let mut found_keys = [false; 3];
-    for (idx, line) in lines.iter_mut().enumerate() {
+    let mut out_lines: Vec<String> = Vec::with_capacity(base.len() + 6);
+    let mut saved_prev: Vec<String> = Vec::new();
+
+    for line in base {
         let t = line.trim();
         if t.starts_with('[') && t.ends_with(']') {
             in_wsl2 = t.eq_ignore_ascii_case("[wsl2]");
             if in_wsl2 && wsl2_idx.is_none() {
-                wsl2_idx = Some(idx);
+                wsl2_idx = Some(out_lines.len());
             }
+            out_lines.push(line);
             continue;
         }
         if in_wsl2 {
-            let matched = t.split_once('=').and_then(|(k, _)| {
+            let is_managed_key = t.split_once('=').is_some_and(|(k, _)| {
                 let kt = k.trim();
-                wanted
-                    .iter()
-                    .enumerate()
-                    .find(|(_, (wk, _))| kt.eq_ignore_ascii_case(wk))
-                    .map(|(wi, (_, wline))| (wi, *wline))
+                wanted.iter().any(|(wk, _)| kt.eq_ignore_ascii_case(wk))
             });
-            if let Some((wi, wline)) = matched {
-                *line = wline.to_string();
-                found_keys[wi] = true;
+            if is_managed_key {
+                // Save original user value so disabling restores it cleanly.
+                saved_prev.push(format!("{}{}", WSL_PREV_PREFIX, t));
+                continue;
             }
         }
+        out_lines.push(line);
     }
 
-    let mut missing: Vec<String> = Vec::new();
-    for (wi, (_, wline)) in wanted.iter().enumerate() {
-        if !found_keys[wi] {
-            missing.push((*wline).to_string());
-        }
+    let mut block: Vec<String> = saved_prev;
+    block.push(WSL_MARKER.to_string());
+    for (_, wline) in wanted {
+        block.push(wline.to_string());
     }
-    if !missing.is_empty() {
-        if let Some(sec_i) = wsl2_idx {
-            let mut insert_at = sec_i + 1;
-            while insert_at < lines.len() {
-                let t = lines[insert_at].trim();
-                if t.starts_with('[') && t.ends_with(']') {
-                    break;
-                }
-                insert_at += 1;
+
+    if let Some(sec_i) = wsl2_idx {
+        let mut insert_at = sec_i + 1;
+        while insert_at < out_lines.len() {
+            let t = out_lines[insert_at].trim();
+            if t.starts_with('[') && t.ends_with(']') {
+                break;
             }
-            lines.insert(insert_at, "# LunaPatcher WSL2".to_string());
-            for (off, m) in missing.into_iter().enumerate() {
-                lines.insert(insert_at + 1 + off, m);
-            }
-        } else {
-            if !lines.is_empty() && !lines.last().map(|l| l.trim().is_empty()).unwrap_or(true) {
-                lines.push(String::new());
-            }
-            lines.push("[wsl2]".to_string());
-            lines.push("# LunaPatcher WSL2".to_string());
-            lines.extend(missing);
+            insert_at += 1;
         }
+        for (off, item) in block.into_iter().enumerate() {
+            out_lines.insert(insert_at + off, item);
+        }
+    } else {
+        if !out_lines.is_empty() && !out_lines.last().map(|l| l.trim().is_empty()).unwrap_or(true) {
+            out_lines.push(String::new());
+        }
+        out_lines.push("[wsl2]".to_string());
+        out_lines.extend(block);
     }
-    let mut out = lines.join("\r\n");
+
+    let mut out = out_lines.join("\r\n");
     if !out.ends_with("\r\n") {
         out.push_str("\r\n");
     }
@@ -477,11 +583,15 @@ fn merge_wslconfig(existing: &str, enable: bool) -> String {
 pub fn configure_wsl_networking(enable: bool) -> Result<String, String> {
     let profile = std::env::var("USERPROFILE").map_err(|_| "USERPROFILE не найден".to_string())?;
     let path = PathBuf::from(profile).join(".wslconfig");
-    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let existing = match fs::read(&path) {
+        Ok(bytes) => decode_text_with_bom(&bytes)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("Не удалось прочитать .wslconfig: {}", e)),
+    };
     let next = merge_wslconfig(&existing, enable);
     if !enable && next.trim().is_empty() {
         if path.exists() {
-            let _ = fs::remove_file(&path);
+            fs::remove_file(&path).map_err(|e| format!("Не удалось удалить .wslconfig: {}", e))?;
         }
         return Ok("Настройки WSL (.wslconfig) очищены".into());
     }
@@ -498,15 +608,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wslconfig_merge_preserves_user_settings() {
-        let base = "[wsl2]\r\nmemory=8GB\r\nprocessors=4\r\n";
+    fn wslconfig_merge_preserves_and_restores_user_settings() {
+        let base = "\u{FEFF}[wsl2]\r\nmemory=8GB\r\nnetworkingMode=nat\r\nprocessors=4\r\n";
         let enabled = merge_wslconfig(base, true);
+        assert_eq!(enabled.matches("[wsl2]").count(), 1);
         assert!(enabled.contains("memory=8GB"));
         assert!(enabled.contains("networkingMode=mirrored"));
         assert!(enabled.contains("dnsTunneling=true"));
         assert!(enabled.contains("autoProxy=true"));
         let disabled = merge_wslconfig(&enabled, false);
         assert!(disabled.contains("memory=8GB"));
+        assert!(disabled.contains("networkingMode=nat"));
         assert!(!disabled.contains("networkingMode=mirrored"));
+        assert!(disabled.ends_with("\r\n"));
+
+        // Fresh file created by LunaPatcher collapses to empty on disable so file can be removed.
+        let fresh = merge_wslconfig("", true);
+        assert_eq!(merge_wslconfig(&fresh, false), "");
+
+        // UTF-16 LE BOM decoding works.
+        let mut utf16 = vec![0xFF, 0xFE];
+        for u in "[wsl2]\r\nmemory=4GB\r\n".encode_utf16() {
+            utf16.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(decode_text_with_bom(&utf16).unwrap(), "[wsl2]\r\nmemory=4GB\r\n");
+    }
+
+    #[test]
+    fn partial_app_config_deserializes_with_defaults() {
+        let cfg: AppConfig = serde_json::from_str(r#"{"language":"ru"}"#).unwrap();
+        assert_eq!(cfg.language, "ru");
+        assert!(cfg.smart_dns_enabled);
+        assert!(cfg.auto_heal);
+        assert_eq!(cfg.ag_transport, "warp");
     }
 }

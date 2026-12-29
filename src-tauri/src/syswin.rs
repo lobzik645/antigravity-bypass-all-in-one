@@ -28,6 +28,10 @@ const OFN_EXPLORER: u32 = 0x0008_0000;
 const GWLP_WNDPROC: i32 = -4;
 const WM_QUERYENDSESSION: u32 = 0x0011;
 const WM_ENDSESSION: u32 = 0x0016;
+const WM_SETTINGCHANGE: u32 = 0x001A;
+const HWND_BROADCAST: isize = 0xFFFF;
+const SMTO_ABORTIFHUNG: u32 = 0x0002;
+const COINIT_APARTMENTTHREADED: u32 = 0x2;
 
 const NIM_ADD: u32 = 0x0000_0000;
 const NIM_MODIFY: u32 = 0x0000_0001;
@@ -109,6 +113,7 @@ struct OpenFileNameW {
 #[link(name = "kernel32")]
 extern "system" {
     fn GetLastError() -> u32;
+    fn GetCurrentThreadId() -> u32;
     fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
     fn GetSystemWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32;
     fn GetUserDefaultUILanguage() -> u16;
@@ -118,6 +123,12 @@ extern "system" {
         pwsz_languages_buffer: *mut u16,
         pcch_languages_buffer: *mut u32,
     ) -> i32;
+}
+
+#[link(name = "ole32")]
+extern "system" {
+    fn CoInitializeEx(pv_reserved: *mut std::ffi::c_void, dw_coinit: u32) -> i32;
+    fn CoUninitialize();
 }
 
 const MUI_LANGUAGE_NAME: u32 = 0x0000_0008;
@@ -291,6 +302,16 @@ extern "system" {
     fn SetWindowLongPtrW(hwnd: isize, index: i32, new_long: isize) -> isize;
     fn CallWindowProcW(prev: isize, hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
     fn DefWindowProcW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+    fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+    fn SendMessageTimeoutW(
+        hwnd: isize,
+        msg: u32,
+        wparam: usize,
+        lparam: *const u16,
+        flags: u32,
+        timeout: u32,
+        result: *mut usize,
+    ) -> isize;
     fn DestroyIcon(hicon: isize) -> i32;
 }
 
@@ -495,9 +516,22 @@ pub fn pick_executable_dialog(
         Some(to_wide_null(&dir.to_string_lossy()))
     });
 
+    // Only pass owner_hwnd if it belongs to the calling thread (cross-thread modal owner can deadlock Win32 UI),
+    // and initialize STA COM for OFN_EXPLORER shell extensions.
+    let safe_owner = if owner_hwnd != 0 {
+        let owner_tid = unsafe { GetWindowThreadProcessId(owner_hwnd, std::ptr::null_mut()) };
+        if owner_tid == unsafe { GetCurrentThreadId() } {
+            owner_hwnd
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
     let mut ofn: OpenFileNameW = unsafe { std::mem::zeroed() };
     ofn.l_struct_size = std::mem::size_of::<OpenFileNameW>() as u32;
-    ofn.hwnd_owner = owner_hwnd;
+    ofn.hwnd_owner = safe_owner;
     ofn.lpstr_filter = filter.as_ptr();
     ofn.n_filter_index = 1;
     ofn.lpstr_file = file_buf.as_mut_ptr();
@@ -506,7 +540,11 @@ pub fn pick_executable_dialog(
     ofn.lpstr_title = title_w.as_ptr();
     ofn.flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
 
+    let com_hr = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED) };
     let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if com_hr == 0 || com_hr == 1 {
+        unsafe { CoUninitialize() };
+    }
     if ok == 0 {
         return None;
     }
@@ -528,7 +566,10 @@ pub fn is_port53_available() -> bool {
     false
 }
 
-fn extract_dead_loopback_port(val: &str) -> Option<u16> {
+/// Only matches dead loopback proxies on known Antigravity/AI-Unlocker/legacy LunaPatcher ports
+/// so we NEVER delete a user's own stopped Clash/v2rayN/Hiddify/Fiddler proxy env vars.
+fn extract_known_stale_loopback_port(val: &str) -> Option<u16> {
+    const KNOWN_STALE_PORTS: &[u16] = &[53129, 18421];
     let trimmed = val.trim();
     let rest = trimmed
         .strip_prefix("http://")
@@ -544,16 +585,35 @@ fn extract_dead_loopback_port(val: &str) -> Option<u16> {
         return None;
     }
     let port: u16 = port_s.trim().parse().ok()?;
+    if !KNOWN_STALE_PORTS.contains(&port) {
+        return None;
+    }
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
-    if StdTcpStream::connect_timeout(&addr, Duration::from_millis(140)).is_err() {
+    if StdTcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_err() {
         Some(port)
     } else {
         None
     }
 }
 
-/// Detects leftover third-party proxy env variables in `HKCU\Environment` (such as `AG_LS_PROXY`
-/// left behind by AI Unlocker, or dead localhost `HTTP_PROXY`/`HTTPS_PROXY` ports).
+pub fn broadcast_environment_change() {
+    let env_w = to_wide_null("Environment");
+    let mut res: usize = 0;
+    unsafe {
+        let _ = SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            0,
+            env_w.as_ptr(),
+            SMTO_ABORTIFHUNG,
+            1000,
+            &mut res,
+        );
+    }
+}
+
+/// Detects leftover Antigravity/AI-Unlocker proxy env variables in `HKCU\Environment` (`AG_LS_PROXY`
+/// or dead legacy ports `53129`/`18421`). Registry value names are case-insensitive on Windows.
 pub fn detect_stale_env_proxy() -> Option<String> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let env = hkcu.open_subkey("Environment").ok()?;
@@ -563,9 +623,9 @@ pub fn detect_stale_env_proxy() -> Option<String> {
             return Some(format!("AG_LS_PROXY={}", t));
         }
     }
-    for name in ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"] {
+    for name in ["HTTPS_PROXY", "HTTP_PROXY"] {
         if let Ok(v) = env.get_value::<String, _>(name) {
-            if let Some(dead_port) = extract_dead_loopback_port(&v) {
+            if let Some(dead_port) = extract_known_stale_loopback_port(&v) {
                 return Some(format!("{}=127.0.0.1:{}", name, dead_port));
             }
         }
@@ -573,7 +633,8 @@ pub fn detect_stale_env_proxy() -> Option<String> {
     None
 }
 
-/// Cleans leftover `AG_LS_PROXY` and dead localhost `HTTP_PROXY`/`HTTPS_PROXY` entries from `HKCU\Environment`.
+/// Cleans leftover `AG_LS_PROXY` and dead known-port `HTTP_PROXY`/`HTTPS_PROXY` entries from `HKCU\Environment`,
+/// broadcasting `WM_SETTINGCHANGE` so Explorer and new shells pick up the removal immediately.
 pub fn clear_stale_env_proxy() -> Vec<String> {
     let mut cleaned = Vec::new();
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
@@ -585,14 +646,17 @@ pub fn clear_stale_env_proxy() -> Vec<String> {
             cleaned.push(format!("Удалена чужая переменная AG_LS_PROXY ({})", v.trim()));
         }
     }
-    for name in ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"] {
+    for name in ["HTTPS_PROXY", "HTTP_PROXY"] {
         if let Ok(v) = env.get_value::<String, _>(name) {
-            if let Some(dead_port) = extract_dead_loopback_port(&v) {
+            if let Some(dead_port) = extract_known_stale_loopback_port(&v) {
                 if env.delete_value(name).is_ok() {
                     cleaned.push(format!("Удалён мёртвый локальный прокси {} (127.0.0.1:{})", name, dead_port));
                 }
             }
         }
+    }
+    if !cleaned.is_empty() {
+        broadcast_environment_change();
     }
     cleaned
 }
@@ -653,20 +717,20 @@ pub fn install_shutdown_hook(main_hwnd: isize, on_query_resume: fn(), on_confirm
     if main_hwnd == 0 {
         return;
     }
+    let hook_ptr = shutdown_subclass_proc as *const () as isize;
     let _ = RESUME_CB.set(on_query_resume);
     let _ = END_SESSION_CB.set(on_confirmed_shutdown);
     unsafe {
-        // Pre-seed ORIG_WNDPROC before SetWindowLongPtrW so no concurrent message ever sees 0.
         let current = GetWindowLongPtrW(main_hwnd, GWLP_WNDPROC);
+        // Guard against double-subclassing which would cause infinite WndProc recursion.
+        if current == hook_ptr || ORIG_WNDPROC.load(Ordering::SeqCst) != 0 {
+            return;
+        }
         if current != 0 {
             ORIG_WNDPROC.store(current, Ordering::SeqCst);
         }
-        let prev = SetWindowLongPtrW(
-            main_hwnd,
-            GWLP_WNDPROC,
-            shutdown_subclass_proc as *const () as isize,
-        );
-        if prev != 0 {
+        let prev = SetWindowLongPtrW(main_hwnd, GWLP_WNDPROC, hook_ptr);
+        if prev != 0 && prev != hook_ptr {
             ORIG_WNDPROC.store(prev, Ordering::SeqCst);
         }
     }
@@ -713,6 +777,10 @@ pub fn send_windows_notification(main_hwnd: isize, title: &str, body: &str, kind
     std::thread::spawn(move || {
         {
             let _guard = toast_mutex().lock();
+            // Skip stale notification if a newer one superseded it before we acquired the lock.
+            if TOAST_GEN.load(Ordering::SeqCst) != gen {
+                return;
+            }
             let hicon = load_app_small_icon();
             let flags = match kind {
                 NotifyKind::Info => NIIF_INFO,

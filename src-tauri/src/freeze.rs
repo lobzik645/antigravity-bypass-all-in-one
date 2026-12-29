@@ -1,6 +1,7 @@
 use crate::patcher::{is_ag_backend_proc, is_ag_gui_proc};
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Mutex as StdMutex, OnceLock};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use tokio::sync::mpsc::UnboundedSender;
@@ -158,6 +159,7 @@ extern "system" {
         initial_notification: u8,
         notification_handle: *mut isize,
     ) -> u32;
+    fn CancelMibChangeNotify2(notification_handle: isize) -> u32;
     fn GetExtendedTcpTable(
         tcp_table: *mut c_void,
         size: *mut u32,
@@ -170,9 +172,16 @@ extern "system" {
 }
 
 static FROZEN_PIDS: OnceLock<StdMutex<HashMap<u32, usize>>> = OnceLock::new();
+static FREEZE_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static NET_CHANGE_TX: OnceLock<UnboundedSender<()>> = OnceLock::new();
-static NET_NOTIFY_HANDLE: OnceLock<isize> = OnceLock::new();
-static ROUTE_NOTIFY_HANDLE: OnceLock<isize> = OnceLock::new();
+static NET_NOTIFY_HANDLE: AtomicIsize = AtomicIsize::new(0);
+static ROUTE_NOTIFY_HANDLE: AtomicIsize = AtomicIsize::new(0);
+
+/// Permanently blocks any new process freezes during shutdown/exit so no racing task can suspend Antigravity
+/// after emergency resume runs.
+pub fn mark_freeze_shutdown() {
+    FREEZE_SHUTDOWN.store(true, Ordering::SeqCst);
+}
 
 fn frozen_registry() -> &'static StdMutex<HashMap<u32, usize>> {
     FROZEN_PIDS.get_or_init(|| StdMutex::new(HashMap::new()))
@@ -326,6 +335,7 @@ fn suspend_pid_keep_handle(pid: u32) -> Option<isize> {
 
 /// Resumes any tracked frozen PIDs AND any running Antigravity processes (panic-safe: never deadlocks on re-entry).
 pub fn resume_all_antigravity_processes() {
+    let mut lock_contended = false;
     match frozen_registry().try_lock() {
         Ok(mut reg) => {
             for (pid, count) in reg.drain() {
@@ -343,15 +353,16 @@ pub fn resume_all_antigravity_processes() {
             }
         }
         Err(std::sync::TryLockError::WouldBlock) => {
-            // Avoid self-deadlock if panic occurred while holding FROZEN_PIDS; rely on live scan below.
+            // Avoid self-deadlock if panic occurred while holding FROZEN_PIDS; drain suspend counts in live scan below.
+            lock_contended = true;
         }
     }
     let (ide_pids, ls_pids) = collect_ag_pids_split();
-    for pid in ide_pids {
-        resume_pid(pid);
-    }
-    for pid in ls_pids {
-        resume_pid(pid);
+    let passes = if lock_contended { 4 } else { 1 };
+    for pid in ide_pids.into_iter().chain(ls_pids) {
+        for _ in 0..passes {
+            resume_pid(pid);
+        }
     }
 }
 
@@ -433,18 +444,33 @@ impl Drop for FreezeGuard {
 pub fn suspend_antigravity_processes_from(ide_raw: Vec<u32>, ls_raw: Vec<u32>) -> FreezeGuard {
     let mut ls_procs = Vec::new();
     let mut ide_procs = Vec::new();
+    if FREEZE_SHUTDOWN.load(Ordering::SeqCst) {
+        return FreezeGuard { ide_procs, ls_procs };
+    }
 
-    // Suspend language_server / agy FIRST and record each PID immediately so mid-loop panic never orphans freezes.
+    // Hold FROZEN_PIDS around each NtSuspendProcess (~50us) and check FREEZE_SHUTDOWN so exit can never race.
     for pid in ls_raw {
+        let mut reg = frozen_registry().lock().unwrap_or_else(|e| e.into_inner());
+        if FREEZE_SHUTDOWN.load(Ordering::SeqCst) {
+            drop(reg);
+            let mut g = FreezeGuard { ide_procs, ls_procs };
+            g.resume_inner();
+            return g;
+        }
         if let Some(handle) = suspend_pid_keep_handle(pid) {
-            let mut reg = frozen_registry().lock().unwrap_or_else(|e| e.into_inner());
             *reg.entry(pid).or_insert(0) += 1;
             ls_procs.push(FrozenProc { pid, handle });
         }
     }
     for pid in ide_raw {
+        let mut reg = frozen_registry().lock().unwrap_or_else(|e| e.into_inner());
+        if FREEZE_SHUTDOWN.load(Ordering::SeqCst) {
+            drop(reg);
+            let mut g = FreezeGuard { ide_procs, ls_procs };
+            g.resume_inner();
+            return g;
+        }
         if let Some(handle) = suspend_pid_keep_handle(pid) {
-            let mut reg = frozen_registry().lock().unwrap_or_else(|e| e.into_inner());
             *reg.entry(pid).or_insert(0) += 1;
             ide_procs.push(FrozenProc { pid, handle });
         }
@@ -793,7 +819,7 @@ pub fn start_network_interface_watcher(tx: UnboundedSender<()>) {
         )
     };
     if st1 == 0 && iface_handle != 0 {
-        let _ = NET_NOTIFY_HANDLE.set(iface_handle);
+        NET_NOTIFY_HANDLE.store(iface_handle, Ordering::SeqCst);
     }
 
     let mut route_handle: isize = 0;
@@ -807,6 +833,22 @@ pub fn start_network_interface_watcher(tx: UnboundedSender<()>) {
         )
     };
     if st2 == 0 && route_handle != 0 {
-        let _ = ROUTE_NOTIFY_HANDLE.set(route_handle);
+        ROUTE_NOTIFY_HANDLE.store(route_handle, Ordering::SeqCst);
+    }
+}
+
+/// Releases OS IP Helper change notifications cleanly on exit.
+pub fn stop_network_interface_watcher() {
+    let h1 = NET_NOTIFY_HANDLE.swap(0, Ordering::SeqCst);
+    if h1 != 0 {
+        unsafe {
+            let _ = CancelMibChangeNotify2(h1);
+        }
+    }
+    let h2 = ROUTE_NOTIFY_HANDLE.swap(0, Ordering::SeqCst);
+    if h2 != 0 {
+        unsafe {
+            let _ = CancelMibChangeNotify2(h2);
+        }
     }
 }

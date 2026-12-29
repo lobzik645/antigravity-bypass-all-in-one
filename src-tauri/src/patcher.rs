@@ -8,7 +8,8 @@ use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::os::windows::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
@@ -16,8 +17,11 @@ use winreg::{enums::*, RegKey};
 
 const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
 const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+const REPLACEFILE_IGNORE_MERGE_ERRORS: u32 = 0x2;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 const TOKEN_DUPLICATE: u32 = 0x0002;
+const TOKEN_QUERY: u32 = 0x0008;
 const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
 const SECURITY_IMPERSONATION: u32 = 2;
 const TOKEN_PRIMARY: u32 = 1;
@@ -62,8 +66,26 @@ struct ProcessInformation {
 #[link(name = "kernel32")]
 extern "system" {
     fn MoveFileExW(existing: *const u16, new_file: *const u16, flags: u32) -> i32;
+    fn ReplaceFileW(
+        replaced_file_name: *const u16,
+        replacement_file_name: *const u16,
+        backup_file_name: *const u16,
+        replace_flags: u32,
+        exclude: *mut std::ffi::c_void,
+        reserved: *mut std::ffi::c_void,
+    ) -> i32;
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
     fn CloseHandle(handle: isize) -> i32;
+}
+
+#[link(name = "userenv")]
+extern "system" {
+    fn CreateEnvironmentBlock(
+        lp_environment: *mut *mut u16,
+        h_token: isize,
+        b_inherit: i32,
+    ) -> i32;
+    fn DestroyEnvironmentBlock(lp_environment: *mut u16) -> i32;
 }
 
 #[link(name = "user32")]
@@ -100,20 +122,57 @@ fn to_wide_null(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
 }
 
-pub fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Ok(meta) = fs::symlink_metadata(dest) {
-        if meta.file_type().is_symlink() {
-            return Err("Целевой файл является символической ссылкой".into());
+/// Adds `\\?\` prefix for long local drive paths (>240 chars) so deep Electron + `.agtmp` paths never hit MAX_PATH.
+fn long_path_buf(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy().replace('/', "\\");
+    if s.len() > 240 && !s.starts_with(r"\\?\") && s.as_bytes().get(1) == Some(&b':') {
+        PathBuf::from(format!(r"\\?\{}", s))
+    } else {
+        PathBuf::from(s)
+    }
+}
+
+/// True for BOTH symlinks and NTFS directory junctions (`FILE_ATTRIBUTE_REPARSE_POINT`).
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+fn path_is_reparse_or_err(p: &Path) -> bool {
+    fs::symlink_metadata(p).map(|m| is_reparse_point(&m)).unwrap_or(true)
+}
+
+fn reject_reparse_dest(dest: &Path) -> Result<bool, String> {
+    if let Some(parent) = dest.parent() {
+        if let Ok(pm) = fs::symlink_metadata(parent) {
+            if is_reparse_point(&pm) {
+                return Err("Родительская папка является символической ссылкой или junction".into());
+            }
         }
     }
+    match fs::symlink_metadata(dest) {
+        Ok(meta) => {
+            if is_reparse_point(&meta) {
+                return Err("Целевой файл является символической ссылкой".into());
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("ошибка проверки файла: {}", e)),
+    }
+}
+
+pub fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    let dest_exists = reject_reparse_dest(dest)?;
     let seq = FILE_OP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = PathBuf::from(format!(
+    let tmp = long_path_buf(&PathBuf::from(format!(
         "{}.{}.{}.{}.agtmp",
         dest.display(),
         std::process::id(),
         seq,
         random_hex(6)
-    ));
+    )));
+    let dest_lp = long_path_buf(dest);
+
     let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -126,19 +185,50 @@ pub fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<(), String> {
     }
     drop(f);
 
+    // Clear Windows FILE_ATTRIBUTE_READONLY on existing target if needed (does not alter NTFS DACL).
+    if dest_exists {
+        if let Ok(meta) = fs::symlink_metadata(&dest_lp) {
+            if !is_reparse_point(&meta) && meta.permissions().readonly() {
+                let mut perms = meta.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(&dest_lp, perms);
+            }
+        }
+    }
+
     let w_tmp = to_wide_null(tmp.as_os_str());
-    let w_dest = to_wide_null(dest.as_os_str());
-    let ok = unsafe {
-        MoveFileExW(
-            w_tmp.as_ptr(),
-            w_dest.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
+    let w_dest = to_wide_null(dest_lp.as_os_str());
+
+    // Prefer ReplaceFileW on existing files to preserve original owner & DACL.
+    let replaced = if dest_exists {
+        unsafe {
+            ReplaceFileW(
+                w_dest.as_ptr(),
+                w_tmp.as_ptr(),
+                std::ptr::null(),
+                REPLACEFILE_IGNORE_MERGE_ERRORS,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ) != 0
+        }
+    } else {
+        false
     };
-    if ok == 0 {
-        let err = std::io::Error::last_os_error();
-        let _ = fs::remove_file(&tmp);
-        return Err(err.to_string());
+
+    if !replaced {
+        let ok = unsafe {
+            MoveFileExW(
+                w_tmp.as_ptr(),
+                w_dest.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            let _ = fs::remove_file(&tmp);
+            return Err(err.to_string());
+        }
     }
     Ok(())
 }
@@ -207,7 +297,7 @@ pub fn ag_ide_default_dir() -> PathBuf {
     PathBuf::from(local).join("Programs").join("Antigravity IDE")
 }
 
-/// Rejects UNC (`\\server\share`), device (`\\.\`, `\\?\`), relative, and control-char paths.
+/// Rejects UNC (`\\server\share`), device (`\\.\`, `\\?\`), relative, traversal (`.`/`..`), and control-char paths.
 pub fn is_safe_local_user_path(raw: &str) -> bool {
     let s = raw.trim().trim_matches('"').trim();
     if s.is_empty() || s.len() > 512 {
@@ -217,10 +307,18 @@ pub fn is_safe_local_user_path(raw: &str) -> bool {
         return false;
     }
     let bytes = s.as_bytes();
-    bytes.len() >= 3
+    if !(bytes.len() >= 3
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
-        && (bytes[2] == b'\\' || bytes[2] == b'/')
+        && (bytes[2] == b'\\' || bytes[2] == b'/'))
+    {
+        return false;
+    }
+    let norm = s.replace('/', "\\");
+    !norm.split('\\').any(|seg| seg == "." || seg == "..")
+        && !Path::new(&norm)
+            .components()
+            .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
 }
 
 fn clean_user_path(raw: Option<&str>) -> Option<PathBuf> {
@@ -228,16 +326,41 @@ fn clean_user_path(raw: Option<&str>) -> Option<PathBuf> {
     if !is_safe_local_user_path(s) {
         None
     } else {
-        Some(PathBuf::from(s))
+        Some(PathBuf::from(s.replace('/', "\\")))
     }
 }
 
 fn push_unique_path(list: &mut Vec<PathBuf>, path: PathBuf) {
+    let norm = PathBuf::from(path.to_string_lossy().replace('/', "\\"));
+    let norm_s = norm.to_string_lossy();
     if !list
         .iter()
-        .any(|t| t.to_string_lossy().eq_ignore_ascii_case(&path.to_string_lossy()))
+        .any(|t| t.to_string_lossy().eq_ignore_ascii_case(&norm_s))
     {
-        list.push(path);
+        list.push(norm);
+    }
+}
+
+/// Resolves symlinks/WinGet links to their real local file path so patching doesn't fail on symlink targets.
+fn resolve_real_patch_target(path: &Path) -> Option<PathBuf> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if is_reparse_point(&meta) {
+        let canon = fs::canonicalize(path).ok()?;
+        let s = canon.to_string_lossy();
+        let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        if is_safe_local_user_path(stripped) {
+            let real = PathBuf::from(stripped);
+            if let Ok(rm) = fs::symlink_metadata(&real) {
+                if !is_reparse_point(&rm) && rm.is_file() {
+                    return Some(real);
+                }
+            }
+        }
+        None
+    } else if meta.is_file() {
+        Some(PathBuf::from(path.to_string_lossy().replace('/', "\\")))
+    } else {
+        None
     }
 }
 
@@ -278,10 +401,10 @@ fn resolve_exe_in_dir(dir: &Path, expected_names: &[&str], depth: usize) -> Opti
     let Ok(rd) = fs::read_dir(dir) else { return None };
     let mut subdirs = Vec::new();
     for entry in rd.flatten() {
-        if entry.file_type().map(|t| t.is_symlink()).unwrap_or(false) {
+        let p = entry.path();
+        if path_is_reparse_or_err(&p) {
             continue;
         }
-        let p = entry.path();
         if p.is_file() {
             if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
                 let low = name.to_lowercase();
@@ -338,136 +461,131 @@ fn resolve_custom_exe(raw: Option<&str>, expected_names: &[&str]) -> Option<Path
     None
 }
 
-fn candidate_ag2_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    let mut push = |p: PathBuf| {
-        if p.is_dir() && !is_broad_shared_dir(&p) {
-            push_unique_path(&mut dirs, p);
+fn is_unc_path(s: &str) -> bool {
+    let t = s.trim().trim_matches('"');
+    t.starts_with(r"\\") || t.starts_with("//")
+}
+
+/// Extracts parent directory from quoted or unquoted `UninstallString` (handling `/S` flags properly).
+fn extract_uninstall_exe_parent(uninst: &str) -> Option<PathBuf> {
+    let trimmed = uninst.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let exe_part = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or("").trim()
+    } else {
+        let low = trimmed.to_lowercase();
+        if let Some(pos) = low.find(".exe") {
+            trimmed[..pos + 4].trim()
+        } else {
+            trimmed.split_whitespace().next().unwrap_or("")
+        }
+    };
+    if exe_part.is_empty() || is_unc_path(exe_part) || exe_part.to_lowercase().contains("msiexec") {
+        return None;
+    }
+    Path::new(exe_part).parent().map(|p| p.to_path_buf())
+}
+
+/// Single shared 3-hive Uninstall registry enumerator (eliminates duplicate scans & drift).
+fn for_each_uninstall_app(mut cb: impl FnMut(&str, &RegKey)) {
+    const UNINSTALL_ROOTS: [(winreg::HKEY, &str); 3] = [
+        (HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (HKEY_LOCAL_MACHINE, r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+    ];
+    for (root, sub) in UNINSTALL_ROOTS {
+        if let Ok(key) = RegKey::predef(root).open_subkey(sub) {
+            for name in key.enum_keys().flatten() {
+                if let Ok(app_key) = key.open_subkey(&name) {
+                    let disp: String = app_key.get_value("DisplayName").unwrap_or_default();
+                    if !disp.is_empty() {
+                        cb(&disp.to_lowercase(), &app_key);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_uninstall_dirs_from_key(app_key: &RegKey, push: &mut impl FnMut(PathBuf)) {
+    if let Ok(loc) = app_key.get_value::<String, _>("InstallLocation") {
+        let clean = loc.trim().trim_matches('"');
+        if !clean.is_empty() && !is_unc_path(clean) {
+            push(PathBuf::from(clean));
+        }
+    }
+    if let Ok(uninst) = app_key.get_value::<String, _>("UninstallString") {
+        if let Some(parent) = extract_uninstall_exe_parent(&uninst) {
+            push(parent);
+        }
+    }
+    if let Ok(icon) = app_key.get_value::<String, _>("DisplayIcon") {
+        let clean = icon.split(',').next().unwrap_or("").trim().trim_matches('"');
+        if !clean.is_empty() && !is_unc_path(clean) {
+            if let Some(parent) = Path::new(clean).parent() {
+                push(parent.to_path_buf());
+            }
+        }
+    }
+}
+
+/// Single-pass discovery of both Antigravity 2.0 and Antigravity IDE candidate directories.
+fn candidate_ag_and_ide_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut ag2_dirs = Vec::new();
+    let mut ide_dirs = Vec::new();
+    let mut push_ag2 = |p: PathBuf| {
+        if !is_unc_path(&p.to_string_lossy()) && p.is_dir() && !is_broad_shared_dir(&p) {
+            push_unique_path(&mut ag2_dirs, p);
+        }
+    };
+    let mut push_ide = |p: PathBuf| {
+        if !is_unc_path(&p.to_string_lossy()) && p.is_dir() && !is_broad_shared_dir(&p) {
+            push_unique_path(&mut ide_dirs, p);
         }
     };
 
-    push(ag2_default_dir());
+    push_ag2(ag2_default_dir());
+    push_ide(ag_ide_default_dir());
 
     // Official Antigravity 2.0 App NSIS registry key (verified on v2.38.0).
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     if let Ok(key) = hkcu.open_subkey(r"Software\121a0be4-63bd-531e-acf8-fc3924c7e984") {
         if let Ok(loc) = key.get_value::<String, _>("InstallLocation") {
             let clean = loc.trim().trim_matches('"');
-            if !clean.is_empty() {
-                push(PathBuf::from(clean));
+            if !clean.is_empty() && !is_unc_path(clean) {
+                push_ag2(PathBuf::from(clean));
             }
         }
     }
 
     if let Ok(pf) = std::env::var("ProgramFiles") {
-        push(PathBuf::from(pf).join("Antigravity"));
+        push_ag2(PathBuf::from(&pf).join("Antigravity"));
+        push_ide(PathBuf::from(pf).join("Antigravity IDE"));
     }
     if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
-        push(PathBuf::from(pf86).join("Antigravity"));
+        push_ag2(PathBuf::from(&pf86).join("Antigravity"));
+        push_ide(PathBuf::from(pf86).join("Antigravity IDE"));
     }
     if let Ok(profile) = std::env::var("USERPROFILE") {
-        push(PathBuf::from(profile).join("scoop").join("apps").join("antigravity").join("current"));
+        let p = PathBuf::from(profile);
+        push_ag2(p.join("scoop").join("apps").join("antigravity").join("current"));
+        push_ide(p.join("scoop").join("apps").join("antigravity-ide").join("current"));
     }
 
-    let uninstall_roots = [
-        (HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
-        (HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
-        (HKEY_LOCAL_MACHINE, r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
-    ];
-    for (root, sub) in uninstall_roots {
-        if let Ok(key) = RegKey::predef(root).open_subkey(sub) {
-            for name in key.enum_keys().flatten() {
-                if let Ok(app_key) = key.open_subkey(&name) {
-                    let disp: String = app_key.get_value("DisplayName").unwrap_or_default();
-                    let low = disp.to_lowercase();
-                    if low.contains("antigravity")
-                        && !low.contains("antigravity ide")
-                        && !low.contains("control")
-                        && !low.contains("lunapatcher")
-                    {
-                        if let Ok(loc) = app_key.get_value::<String, _>("InstallLocation") {
-                            let clean = loc.trim().trim_matches('"');
-                            if !clean.is_empty() {
-                                push(PathBuf::from(clean));
-                            }
-                        }
-                        if let Ok(uninst) = app_key.get_value::<String, _>("UninstallString") {
-                            let clean = uninst.trim().trim_start_matches('"');
-                            let exe_part = clean.split('"').next().unwrap_or(clean).trim();
-                            if !exe_part.to_lowercase().contains("msiexec") {
-                                if let Some(parent) = Path::new(exe_part).parent() {
-                                    push(parent.to_path_buf());
-                                }
-                            }
-                        }
-                        if let Ok(icon) = app_key.get_value::<String, _>("DisplayIcon") {
-                            let clean = icon.split(',').next().unwrap_or("").trim().trim_matches('"');
-                            if let Some(parent) = Path::new(clean).parent() {
-                                push(parent.to_path_buf());
-                            }
-                        }
-                    }
-                }
-            }
+    for_each_uninstall_app(|low, app_key| {
+        if low.contains("control") || low.contains("lunapatcher") {
+            return;
         }
-    }
-
-    dirs
-}
-
-fn candidate_ide_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    let mut push = |p: PathBuf| {
-        if p.is_dir() && !is_broad_shared_dir(&p) {
-            push_unique_path(&mut dirs, p);
+        if low.contains("antigravity ide") {
+            collect_uninstall_dirs_from_key(app_key, &mut push_ide);
+        } else if low.contains("antigravity") {
+            collect_uninstall_dirs_from_key(app_key, &mut push_ag2);
         }
-    };
+    });
 
-    push(ag_ide_default_dir());
-    if let Ok(pf) = std::env::var("ProgramFiles") {
-        push(PathBuf::from(pf).join("Antigravity IDE"));
-    }
-    if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
-        push(PathBuf::from(pf86).join("Antigravity IDE"));
-    }
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        push(PathBuf::from(profile).join("scoop").join("apps").join("antigravity-ide").join("current"));
-    }
-
-    let uninstall_roots = [
-        (HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
-        (HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
-        (HKEY_LOCAL_MACHINE, r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
-    ];
-    for (root, sub) in uninstall_roots {
-        if let Ok(key) = RegKey::predef(root).open_subkey(sub) {
-            for name in key.enum_keys().flatten() {
-                if let Ok(app_key) = key.open_subkey(&name) {
-                    let disp: String = app_key.get_value("DisplayName").unwrap_or_default();
-                    let low = disp.to_lowercase();
-                    if low.contains("antigravity ide")
-                        && !low.contains("control")
-                        && !low.contains("lunapatcher")
-                    {
-                        if let Ok(loc) = app_key.get_value::<String, _>("InstallLocation") {
-                            let clean = loc.trim().trim_matches('"');
-                            if !clean.is_empty() {
-                                push(PathBuf::from(clean));
-                            }
-                        }
-                        if let Ok(icon) = app_key.get_value::<String, _>("DisplayIcon") {
-                            let clean = icon.split(',').next().unwrap_or("").trim().trim_matches('"');
-                            if let Some(parent) = Path::new(clean).parent() {
-                                push(parent.to_path_buf());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    dirs
+    (ag2_dirs, ide_dirs)
 }
 
 /// Discovers Antigravity CLI (`agy.exe`) from all official & common Windows install locations (skipping UNC PATHs).
@@ -492,8 +610,8 @@ fn auto_detect_cli() -> Option<PathBuf> {
     if let Ok(path_env) = std::env::var("PATH") {
         for seg in path_env.split(';') {
             let trimmed = seg.trim().trim_matches('"');
-            // Skip UNC network paths (\\server\...) which can stall for 5-20 seconds!
-            if !trimmed.is_empty() && !trimmed.starts_with(r"\\") {
+            // Skip UNC network paths (\\server\... or //server/...) which can stall for 5-20 seconds!
+            if !trimmed.is_empty() && !is_unc_path(trimmed) {
                 dirs.push(PathBuf::from(trimmed));
             }
         }
@@ -519,26 +637,29 @@ fn walk_dir_find_targets(dir: &Path, targets: &mut Vec<PathBuf>, depth: usize) {
     }
     let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
-        if entry.file_type().map(|t| t.is_symlink()).unwrap_or(false) {
+        let path = entry.path();
+        if path_is_reparse_or_err(&path) {
             continue;
         }
-        let path = entry.path();
         if path.is_dir() {
             let skip = path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .map(|n| matches!(n.to_lowercase().as_str(), "node_modules" | ".git" | "locales"))
+                .map(|n| {
+                    matches!(
+                        n.to_lowercase().as_str(),
+                        "node_modules" | ".git" | "locales" | "windsurf" | "codeium"
+                    )
+                })
                 .unwrap_or(false);
             if !skip {
                 walk_dir_find_targets(&path, targets, depth + 1);
             }
         } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
             let low = name.to_lowercase();
-            if ((low.starts_with("language_server") && low.ends_with(".exe"))
+            if (low.starts_with("language_server") && low.ends_with(".exe"))
                 || low == "agy.exe"
-                || low == "antigravity-cli.exe")
-                && !low.ends_with(".orig")
-                && !low.ends_with(".agtmp")
+                || low == "antigravity-cli.exe"
             {
                 push_unique_path(targets, path);
             }
@@ -553,8 +674,7 @@ pub fn find_ag_files_with_paths(
 ) -> AgFiles {
     let mut targets = Vec::new();
 
-    let ag2_dirs = candidate_ag2_dirs();
-    let ide_dirs = candidate_ide_dirs();
+    let (ag2_dirs, ide_dirs) = candidate_ag_and_ide_dirs();
 
     let mut auto_ag2: Option<PathBuf> = None;
     for dir in &ag2_dirs {
@@ -575,19 +695,22 @@ pub fn find_ag_files_with_paths(
     // Also include IDE 2.6+ / extension-managed %USERPROFILE%\.gemini\bin\agy.exe if present.
     if let Ok(profile) = std::env::var("USERPROFILE") {
         let gemini_agy = PathBuf::from(profile).join(".gemini").join("bin").join("agy.exe");
-        if gemini_agy.is_file() {
-            push_unique_path(&mut targets, gemini_agy);
+        if let Some(real) = resolve_real_patch_target(&gemini_agy) {
+            push_unique_path(&mut targets, real);
         }
     }
 
     let auto_cli = auto_detect_cli();
     if let Some(ref cli) = auto_cli {
         if cli.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("exe")).unwrap_or(false) {
-            push_unique_path(&mut targets, cli.clone());
+            // Resolve WinGet/Scoop symlinks to real target so patching succeeds instead of failing every 45s.
+            if let Some(real) = resolve_real_patch_target(cli) {
+                push_unique_path(&mut targets, real);
+            }
         }
     }
 
-    // Walk custom dirs safely (never recursively walking Desktop/Downloads/Windows/npm).
+    // Walk custom dirs safely (never walking broad shared dirs or parent of standalone CLI exes).
     for custom in [clean_user_path(ag2_path), clean_user_path(ide_path), clean_user_path(cli_path)]
         .into_iter()
         .flatten()
@@ -595,14 +718,15 @@ pub fn find_ag_files_with_paths(
         if custom.is_file() {
             if let Some(name) = custom.file_name().and_then(|n| n.to_str()) {
                 let low = name.to_lowercase();
-                if low.ends_with(".exe")
-                    && !low.ends_with(".orig")
-                    && !low.ends_with(".agtmp")
-                    && (low == "agy.exe"
-                        || low == "antigravity-cli.exe"
-                        || low.starts_with("language_server"))
+                if low == "agy.exe"
+                    || low == "antigravity-cli.exe"
+                    || (low.starts_with("language_server") && low.ends_with(".exe"))
                 {
-                    push_unique_path(&mut targets, custom.clone());
+                    if let Some(real) = resolve_real_patch_target(&custom) {
+                        push_unique_path(&mut targets, real);
+                    }
+                    // Standalone CLI/language_server exe: do not walk parent (avoids patching sibling apps like Windsurf).
+                    continue;
                 }
             }
         }
@@ -612,7 +736,7 @@ pub fn find_ag_files_with_paths(
             custom.parent()
         };
         if let Some(dir) = search_dir {
-            if dir.is_dir() && !is_broad_shared_dir(dir) {
+            if dir.is_dir() && !is_broad_shared_dir(dir) && !path_is_reparse_or_err(dir) {
                 walk_dir_find_targets(dir, &mut targets, 0);
             }
         }
@@ -642,6 +766,36 @@ pub fn find_ag_files_with_paths(
         ide_client,
         cli_client,
     }
+}
+
+/// Natural version comparator so `"1.10.0"` > `"1.9.0"` (unlike lexicographic `str::cmp`).
+fn cmp_natural_str(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ai = a.as_bytes();
+    let mut bi = b.as_bytes();
+    while !ai.is_empty() && !bi.is_empty() {
+        if ai[0].is_ascii_digit() && bi[0].is_ascii_digit() {
+            let an = ai.iter().take_while(|c| c.is_ascii_digit()).count();
+            let bn = bi.iter().take_while(|c| c.is_ascii_digit()).count();
+            let av: u64 = std::str::from_utf8(&ai[..an]).ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+            let bv: u64 = std::str::from_utf8(&bi[..bn]).ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+            match av.cmp(&bv) {
+                std::cmp::Ordering::Equal => {
+                    ai = &ai[an..];
+                    bi = &bi[bn..];
+                }
+                ord => return ord,
+            }
+        } else {
+            match ai[0].to_ascii_lowercase().cmp(&bi[0].to_ascii_lowercase()) {
+                std::cmp::Ordering::Equal => {
+                    ai = &ai[1..];
+                    bi = &bi[1..];
+                }
+                ord => return ord,
+            }
+        }
+    }
+    ai.len().cmp(&bi.len())
 }
 
 /// Finds installed OpenAI Codex MSIX package root folders from Windows AppModel registry & Program Files\WindowsApps.
@@ -684,8 +838,8 @@ fn find_codex_msix_package_roots() -> Vec<PathBuf> {
             }
         }
     }
-    // Sort descending so newest version wins if multiple exist.
-    roots.sort_by(|a, b| b.0.cmp(&a.0));
+    // Sort descending by natural version so 1.10.0 beats 1.9.0.
+    roots.sort_by(|a, b| cmp_natural_str(&b.0, &a.0));
     let mut out = Vec::new();
     for (_, p) in roots {
         push_unique_path(&mut out, p);
@@ -765,44 +919,11 @@ fn auto_detect_codex_desktop() -> Option<PathBuf> {
         push(p.join("scoop").join("apps").join("openai-codex").join("current"));
     }
 
-    let uninstall_roots = [
-        (HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
-        (HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
-        (HKEY_LOCAL_MACHINE, r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
-    ];
-    for (root, sub) in uninstall_roots {
-        if let Ok(key) = RegKey::predef(root).open_subkey(sub) {
-            for name in key.enum_keys().flatten() {
-                if let Ok(app_key) = key.open_subkey(&name) {
-                    let disp: String = app_key.get_value("DisplayName").unwrap_or_default();
-                    let low = disp.to_lowercase();
-                    if low.contains("codex") && !low.contains("lunapatcher") {
-                        if let Ok(loc) = app_key.get_value::<String, _>("InstallLocation") {
-                            let clean = loc.trim().trim_matches('"');
-                            if !clean.is_empty() {
-                                push(PathBuf::from(clean));
-                            }
-                        }
-                        if let Ok(icon) = app_key.get_value::<String, _>("DisplayIcon") {
-                            let clean = icon.split(',').next().unwrap_or("").trim().trim_matches('"');
-                            if let Some(parent) = Path::new(clean).parent() {
-                                push(parent.to_path_buf());
-                            }
-                        }
-                        if let Ok(uninst) = app_key.get_value::<String, _>("UninstallString") {
-                            let clean = uninst.trim().trim_start_matches('"');
-                            let exe_part = clean.split('"').next().unwrap_or(clean).trim();
-                            if !exe_part.to_lowercase().contains("msiexec") {
-                                if let Some(parent) = Path::new(exe_part).parent() {
-                                    push(parent.to_path_buf());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+    for_each_uninstall_app(|low, app_key| {
+        if low.contains("codex") && !low.contains("lunapatcher") {
+            collect_uninstall_dirs_from_key(app_key, &mut push);
         }
-    }
+    });
 
     for dir in dirs {
         if let Some(exe) = resolve_exe_in_dir(
@@ -832,13 +953,13 @@ fn auto_detect_codex_cli() -> Option<PathBuf> {
     }
     if let Ok(pnpm_home) = std::env::var("PNPM_HOME") {
         let clean = pnpm_home.trim().trim_matches('"');
-        if !clean.is_empty() && !clean.starts_with(r"\\") {
+        if !clean.is_empty() && !is_unc_path(clean) {
             push(PathBuf::from(clean));
         }
     }
     if let Ok(nvm) = std::env::var("NVM_SYMLINK") {
         let clean = nvm.trim().trim_matches('"');
-        if !clean.is_empty() && !clean.starts_with(r"\\") {
+        if !clean.is_empty() && !is_unc_path(clean) {
             push(PathBuf::from(clean));
         }
     }
@@ -868,7 +989,7 @@ fn auto_detect_codex_cli() -> Option<PathBuf> {
     if let Ok(path_env) = std::env::var("PATH") {
         for seg in path_env.split(';') {
             let trimmed = seg.trim().trim_matches('"');
-            if !trimmed.is_empty() && !trimmed.starts_with(r"\\") {
+            if !trimmed.is_empty() && !is_unc_path(trimmed) {
                 push(PathBuf::from(trimmed));
             }
         }
@@ -907,7 +1028,9 @@ fn auto_detect_codex_cli() -> Option<PathBuf> {
                                 .unwrap_or(false)
                     })
                     .collect();
-                matches.sort_by(|a, b| b.cmp(a));
+                matches.sort_by(|a, b| {
+                    cmp_natural_str(&b.to_string_lossy(), &a.to_string_lossy())
+                });
                 for ext in matches {
                     for rel in [
                         r"bin\windows-x86_64\codex.exe",
@@ -1073,28 +1196,44 @@ pub fn is_antigravity_running() -> (bool, bool, bool) {
 }
 
 pub fn kill_antigravity() -> usize {
+    kill_antigravity_for_targets(&[])
+}
+
+pub fn kill_antigravity_for_targets(extra_targets: &[PathBuf]) -> usize {
     let self_pid = std::process::id();
+    let target_keys: Vec<String> = extra_targets.iter().map(|p| normalize_cache_key(p)).collect();
     let mut sys = System::new();
     let refresh_kind = ProcessRefreshKind::new().with_exe(UpdateKind::Always);
     sys.refresh_processes_specifics(ProcessesToUpdate::All, refresh_kind);
 
-    let mut killed = 0usize;
+    let matches_proc = |p: &sysinfo::Process| -> bool {
+        if p.pid().as_u32() == self_pid {
+            return false;
+        }
+        let name = p.name().to_string_lossy().to_lowercase();
+        let exe_low = p.exe().map(|e| e.to_string_lossy().replace('/', "\\").to_lowercase());
+        if is_ag_gui_proc(&name) || is_ag_backend_proc(&name, exe_low.as_deref()) {
+            return true;
+        }
+        if let Some(ref ex) = exe_low {
+            if target_keys.iter().any(|k| k == ex) {
+                return true;
+            }
+        }
+        false
+    };
+
     let kill_matching = |sys: &System| -> usize {
         let mut n = 0;
         for p in sys.processes().values() {
-            if p.pid().as_u32() == self_pid {
-                continue;
-            }
-            let name = p.name().to_string_lossy().to_lowercase();
-            let exe_low = p.exe().map(|e| e.to_string_lossy().to_lowercase());
-            if (is_ag_gui_proc(&name) || is_ag_backend_proc(&name, exe_low.as_deref())) && p.kill() {
+            if matches_proc(p) && p.kill() {
                 n += 1;
             }
         }
         n
     };
 
-    killed += kill_matching(&sys);
+    let mut killed = kill_matching(&sys);
 
     if killed > 0 {
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -1102,12 +1241,9 @@ pub fn kill_antigravity() -> usize {
             std::thread::sleep(Duration::from_millis(120));
             sys.refresh_processes_specifics(ProcessesToUpdate::All, refresh_kind);
             let again = kill_matching(&sys);
+            killed += again;
             if again == 0 {
-                let still_alive = sys.processes().values().any(|p| {
-                    let n = p.name().to_string_lossy().to_lowercase();
-                    let e = p.exe().map(|x| x.to_string_lossy().to_lowercase());
-                    is_ag_gui_proc(&n) || is_ag_backend_proc(&n, e.as_deref())
-                });
+                let still_alive = sys.processes().values().any(matches_proc);
                 if !still_alive {
                     std::thread::sleep(Duration::from_millis(100));
                     break;
@@ -1118,21 +1254,48 @@ pub fn kill_antigravity() -> usize {
     killed
 }
 
-fn build_env_block(proxy_url: Option<&str>) -> Vec<u16> {
+/// Builds a sorted UTF-16 environment block from the unelevated Explorer token (`CreateEnvironmentBlock`),
+/// falling back to the current process environment only if `CreateEnvironmentBlock` fails.
+fn build_env_block_for_token(h_token: isize, proxy_url: Option<&str>) -> Vec<u16> {
     let blocked = ["AG_LS_PROXY", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"];
-    // Use vars_os() so unpaired UTF-16 surrogates never panic, and sort by uppercase UTF-16 as Windows requires.
-    let mut vars: Vec<(Vec<u16>, Vec<u16>, Vec<u16>)> = std::env::vars_os()
-        .filter(|(k, _)| {
+    let mut vars: Vec<(Vec<u16>, Vec<u16>, Vec<u16>)> = Vec::new();
+
+    let mut env_ptr: *mut u16 = std::ptr::null_mut();
+    let got_token_env = unsafe { CreateEnvironmentBlock(&mut env_ptr, h_token, 0) != 0 && !env_ptr.is_null() };
+    if got_token_env {
+        unsafe {
+            let mut cur = env_ptr;
+            while *cur != 0 {
+                let mut len = 0usize;
+                while *cur.add(len) != 0 {
+                    len += 1;
+                }
+                let entry = std::slice::from_raw_parts(cur, len);
+                if let Some(eq_pos) = entry.iter().position(|&c| c == b'=' as u16) {
+                    if eq_pos > 0 {
+                        let kw = &entry[..eq_pos];
+                        let vw = &entry[eq_pos + 1..];
+                        let ks = String::from_utf16_lossy(kw);
+                        if !blocked.iter().any(|b| ks.eq_ignore_ascii_case(b)) {
+                            let sort_key: Vec<u16> = ks.to_uppercase().encode_utf16().collect();
+                            vars.push((sort_key, kw.to_vec(), vw.to_vec()));
+                        }
+                    }
+                }
+                cur = cur.add(len + 1);
+            }
+            DestroyEnvironmentBlock(env_ptr);
+        }
+    } else {
+        for (k, v) in std::env::vars_os() {
             let ks = k.to_string_lossy();
-            !blocked.iter().any(|b| ks.eq_ignore_ascii_case(b))
-        })
-        .map(|(k, v)| {
-            let sort_key: Vec<u16> = k.to_string_lossy().to_uppercase().encode_utf16().collect();
-            let kw: Vec<u16> = k.encode_wide().collect();
-            let vw: Vec<u16> = v.encode_wide().collect();
-            (sort_key, kw, vw)
-        })
-        .collect();
+            if !blocked.iter().any(|b| ks.eq_ignore_ascii_case(b)) {
+                let sort_key: Vec<u16> = ks.to_uppercase().encode_utf16().collect();
+                vars.push((sort_key, k.encode_wide().collect(), v.encode_wide().collect()));
+            }
+        }
+    }
+
     if let Some(proxy) = proxy_url {
         for (k, v) in [
             ("HTTP_PROXY", proxy),
@@ -1196,7 +1359,7 @@ fn spawn_unelevated_cmd_env(
         }
 
         let mut h_tok: isize = 0;
-        let ok_tok = OpenProcessToken(h_proc, TOKEN_DUPLICATE, &mut h_tok);
+        let ok_tok = OpenProcessToken(h_proc, TOKEN_DUPLICATE | TOKEN_QUERY, &mut h_tok);
         CloseHandle(h_proc);
         if ok_tok == 0 || h_tok == 0 {
             return Err("OpenProcessToken failed".into());
@@ -1219,7 +1382,7 @@ fn spawn_unelevated_cmd_env(
         let w_app = app.map(|p| to_wide_null(p.as_os_str()));
         let mut w_cmd = to_wide_null(OsStr::new(cmd_line));
         let w_dir = work_dir.map(|p| to_wide_null(p.as_os_str()));
-        let env_block = build_env_block(proxy_url);
+        let env_block = build_env_block_for_token(h_primary, proxy_url);
 
         let mut si: StartupInfoW = std::mem::zeroed();
         si.cb = std::mem::size_of::<StartupInfoW>() as u32;
@@ -1283,7 +1446,7 @@ pub fn open_url_unelevated(url: &str) -> Result<(), String> {
 }
 
 fn validate_gui_safe_path(path: &Path) -> Result<String, String> {
-    let s = path.to_string_lossy().to_string();
+    let s = path.to_string_lossy().replace('/', "\\");
     if !is_safe_local_user_path(&s) || s.contains('"') {
         return Err("Путь содержит недопустимые символы для запуска".into());
     }
@@ -1658,6 +1821,14 @@ pub fn ensure_patches_with_paths(
     };
 
     let mut killed = false;
+    let all_targets: Vec<PathBuf> = outcomes
+        .iter()
+        .filter_map(|o| match o {
+            ScanOutcome::NeedsPatch { path, .. } => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+
     for outcome in outcomes {
         match outcome {
             ScanOutcome::ReadErr { name } => {
@@ -1688,7 +1859,7 @@ pub fn ensure_patches_with_paths(
                 mut str_hits,
             } => {
                 if !killed {
-                    let n = kill_antigravity();
+                    let n = kill_antigravity_for_targets(&all_targets);
                     if n > 0 {
                         details.push(format!("Закрыто процессов Antigravity: {}", n));
                     }
@@ -1697,14 +1868,24 @@ pub fn ensure_patches_with_paths(
 
                 // Re-verify file didn't change on disk (e.g. auto-update) between scan and kill.
                 if pre_sig.is_some() && file_meta_sig(&bin_path) != pre_sig {
+                    let fresh_sig = file_meta_sig(&bin_path);
                     match fs::read(&bin_path) {
                         Ok(fresh) => {
                             bin_hits = find_binary_patterns(&fresh);
                             str_hits = find_ascii(&fresh, b"ineligible");
                             bytes = fresh;
                             if bin_hits.is_empty() && str_hits.is_empty() {
-                                ok_count += 1;
-                                details.push(format!("{} обновился и уже пропатчен", name));
+                                if has_binary_patch(&bytes) || memmem::find(&bytes, b"inexigible").is_some() {
+                                    ok_count += 1;
+                                    if let Some(sig) = fresh_sig {
+                                        meta_cache.insert(normalize_cache_key(&bin_path), sig);
+                                        cache_changed = true;
+                                    }
+                                    details.push(format!("{} обновился и уже пропатчен", name));
+                                } else {
+                                    fail_count += 1;
+                                    details.push(format!("{}: после обновления сигнатуры не найдены", name));
+                                }
                                 continue;
                             }
                         }
@@ -1718,8 +1899,20 @@ pub fn ensure_patches_with_paths(
 
                 let seq = FILE_OP_SEQ.fetch_add(1, Ordering::Relaxed);
                 let stamp = Local::now().format("%Y%m%d-%H%M%S");
-                let bak = PathBuf::from(format!("{}.{}-{:03}.orig", bin_path.display(), stamp, seq % 1000));
-                if let Err(e) = fs::copy(&bin_path, &bak) {
+                let bak = long_path_buf(&PathBuf::from(format!(
+                    "{}.{}-{:03}.orig",
+                    bin_path.display(),
+                    stamp,
+                    seq % 1000
+                )));
+                // Write backup directly from already-loaded bytes with create_new (avoids 2nd disk read & symlink follow).
+                let bak_res = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&bak)
+                    .and_then(|mut f| f.write_all(&bytes));
+                if let Err(e) = bak_res {
+                    let _ = fs::remove_file(&bak);
                     fail_count += 1;
                     details.push(format!("Ошибка создания бэкапа {}: {}", name, e));
                     continue;
@@ -1775,22 +1968,21 @@ pub fn ensure_patches_with_paths(
     }
 }
 
-/// Fast (<1ms, metadata-only) check whether Electron/Antigravity updated in the background
-/// since the last patch so the watchdog can silently re-apply patches.
+/// Truly fast (<1ms, metadata-only) check whether any previously patched binary in `meta_cache`
+/// changed on disk (e.g. Electron/Antigravity background auto-update).
+/// Never re-scans Uninstall registry or triggers infinite kill loops on uncached/NoSignature files.
 pub fn any_binary_needs_repatch(
     meta_cache: &HashMap<String, String>,
-    ag2_path: Option<&str>,
-    ide_path: Option<&str>,
-    cli_path: Option<&str>,
+    _ag2_path: Option<&str>,
+    _ide_path: Option<&str>,
+    _cli_path: Option<&str>,
 ) -> bool {
-    if meta_cache.is_empty() {
-        return false;
-    }
-    let files = find_ag_files_with_paths(ag2_path, ide_path, cli_path);
-    for bin_path in files.targets {
-        let key = normalize_cache_key(&bin_path);
-        if let Some(sig) = file_meta_sig(&bin_path) {
-            if meta_cache.get(&key) != Some(&sig) {
+    for (cached_path, cached_sig) in meta_cache {
+        if is_unc_path(cached_path) {
+            continue;
+        }
+        if let Some(sig) = file_meta_sig(Path::new(cached_path)) {
+            if &sig != cached_sig {
                 return true;
             }
         }
@@ -1814,6 +2006,16 @@ mod tests {
 
         assert!(validate_cmd_safe_path(Path::new(r"C:\Users\me\agy\agy.exe")).is_ok());
         assert!(validate_cmd_safe_path(Path::new(r"C:\bad&calc\agy.exe")).is_err());
+        assert!(!is_safe_local_user_path(r"C:\Windows\."));
+        assert!(!is_safe_local_user_path(r"C:\Users\me\Desktop\.."));
+        assert_eq!(
+            extract_uninstall_exe_parent(r"C:\Program Files\Antigravity\unins000.exe /S"),
+            Some(PathBuf::from(r"C:\Program Files\Antigravity"))
+        );
+        assert_eq!(
+            cmp_natural_str("openai.codex_1.10.0.0", "openai.codex_1.9.0.0"),
+            std::cmp::Ordering::Greater
+        );
         assert!(!is_ag_backend_proc("language_server_windows_x64.exe", None));
         assert!(!is_ag_backend_proc(
             "language_server_windows_x64.exe",

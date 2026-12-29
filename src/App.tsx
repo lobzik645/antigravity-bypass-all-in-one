@@ -367,7 +367,7 @@ function App() {
   };
   const initialBrowserLang = detectBrowserLang();
   const [state, setState] = useState<UiState>({
-    app_version: "6.4.1",
+    app_version: "6.4.2",
     detected_language: initialBrowserLang,
     effective_language: initialBrowserLang,
     update_available: null,
@@ -461,6 +461,8 @@ function App() {
     codex_ide: "",
   });
   const webAiProbeGenRef = useRef<number>(0);
+  const webAiProbingRef = useRef<boolean>(false);
+  const prevWebAiEnabledRef = useRef<boolean>(emptyConfig.web_ai_enabled);
 
   const errorTimerRef = useRef<number | null>(null);
   const savedTimerRef = useRef<number | null>(null);
@@ -522,8 +524,8 @@ function App() {
 
     invoke<UiState>("get_state")
       .then((s) => {
-        if (cancelled) return;
-        if (!gotLiveUpdate && pendingSavesRef.current === 0) {
+        if (cancelled || gotLiveUpdate) return;
+        if (pendingSavesRef.current === 0) {
           lastSyncedPathsRef.current = {
             ag2: s.config.ag2_path ?? "",
             ide: s.config.ide_path ?? "",
@@ -553,10 +555,15 @@ function App() {
       if (errorTimerRef.current) window.clearTimeout(errorTimerRef.current);
       if (savedTimerRef.current) window.clearTimeout(savedTimerRef.current);
       if (copiedTimerRef.current) window.clearTimeout(copiedTimerRef.current);
+      if (reportTimerRef.current) window.clearTimeout(reportTimerRef.current);
     };
   }, []);
 
   useEffect(() => {
+    const enabledChanged = prevWebAiEnabledRef.current !== state.config.web_ai_enabled;
+    prevWebAiEnabledRef.current = state.config.web_ai_enabled;
+    // Do not discard an in-flight `check_web_ai_now` when it updates `web_proxy_mode` during start/auto-heal.
+    if (webAiProbingRef.current && !enabledChanged) return;
     webAiProbeGenRef.current += 1;
     setWebAiResults({});
   }, [state.config.web_ai_enabled, state.web_proxy_mode, state.network_mode]);
@@ -635,6 +642,29 @@ function App() {
     }
   };
 
+  /** Serializes backend config mutations and keeps `configRef` authoritative so queued `patchConfig` never clobbers proxies/DNS. */
+  const enqueueConfigCommand = (
+    run: () => Promise<UiState>,
+    opts?: { onSuccess?: (next: UiState) => void; onError?: (err: unknown) => void }
+  ) => {
+    pendingSavesRef.current += 1;
+    configQueueRef.current = configQueueRef.current.then(async () => {
+      try {
+        const next = await run();
+        pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
+        syncState(next, true);
+        opts?.onSuccess?.(next);
+      } catch (e) {
+        pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
+        if (opts?.onError) {
+          opts.onError(e);
+        } else {
+          showError(e);
+        }
+      }
+    });
+  };
+
   const patchConfig = (patchOrFn: Partial<AppConfig> | ((cur: AppConfig) => Partial<AppConfig>)) => {
     pendingSavesRef.current += 1;
     configQueueRef.current = configQueueRef.current.then(async () => {
@@ -652,9 +682,7 @@ function App() {
       try {
         const next = await invoke<UiState>("update_config", { newCfg: updated });
         pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
-        if (pendingSavesRef.current === 0) {
-          syncState(next, true);
-        }
+        syncState(next, true);
         flashSaved();
       } catch (e) {
         pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
@@ -771,17 +799,12 @@ function App() {
       return;
     }
     if (!isTauriEnv()) return;
-    pendingSavesRef.current += 1;
-    configQueueRef.current = configQueueRef.current.then(async () => {
-      try {
-        const next = await invoke<UiState>("add_custom_proxies", { raw: trimmed });
-        pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
-        syncState(next, pendingSavesRef.current === 0);
-        setProxyDraft("");
-      } catch (e) {
-        pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
-        setProxyError(String(e));
-      }
+    enqueueConfigCommand(() => invoke<UiState>("add_custom_proxies", { raw: trimmed }), {
+      onSuccess: () => {
+        // Only clear draft if user hasn't started typing a new proxy while the IPC was in flight.
+        setProxyDraft((cur) => (cur.trim() === trimmed ? "" : cur));
+      },
+      onError: (e) => setProxyError(String(e)),
     });
   };
 
@@ -795,8 +818,8 @@ function App() {
         map[item.url] = item;
       }
       setProxyProbeResults(map);
-      const next = await invoke<UiState>("get_state");
-      syncState(next);
+      // Sync reordered proxy list through configQueueRef so concurrent patchConfig doesn't clobber it.
+      enqueueConfigCommand(() => invoke<UiState>("get_state"));
     } catch (e) {
       showError(e);
     } finally {
@@ -805,44 +828,26 @@ function App() {
   };
 
   const dismissLogDiagnostic = async () => {
+    const prevDiag = state.log_diagnostic;
     setState((prev) => ({ ...prev, log_diagnostic: null }));
     if (!isTauriEnv()) return;
     try {
       const next = await invoke<UiState>("dismiss_log_diagnostic");
       syncState(next);
-    } catch {
-      // ignore
+    } catch (e) {
+      setState((prev) => ({ ...prev, log_diagnostic: prevDiag }));
+      showError(e);
     }
   };
 
   const removeCustomProxy = async (url: string) => {
     if (!isTauriEnv()) return;
-    pendingSavesRef.current += 1;
-    configQueueRef.current = configQueueRef.current.then(async () => {
-      try {
-        const next = await invoke<UiState>("remove_custom_proxy", { url });
-        pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
-        syncState(next, pendingSavesRef.current === 0);
-      } catch (e) {
-        pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
-        showError(e);
-      }
-    });
+    enqueueConfigCommand(() => invoke<UiState>("remove_custom_proxy", { url }));
   };
 
   const selectCustomProxy = async (url: string) => {
     if (!isTauriEnv()) return;
-    pendingSavesRef.current += 1;
-    configQueueRef.current = configQueueRef.current.then(async () => {
-      try {
-        const next = await invoke<UiState>("select_custom_proxy", { url });
-        pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
-        syncState(next, pendingSavesRef.current === 0);
-      } catch (e) {
-        pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
-        showError(e);
-      }
-    });
+    enqueueConfigCommand(() => invoke<UiState>("select_custom_proxy", { url }));
   };
 
   const checkGoogleRegion = async () => {
@@ -880,48 +885,22 @@ function App() {
       setDnsInput("");
       return;
     }
-    pendingSavesRef.current += 1;
-    configQueueRef.current = configQueueRef.current.then(async () => {
-      try {
-        const next = await invoke<UiState>("add_custom_dns", { url: trimmed });
-        pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
-        syncState(next, pendingSavesRef.current === 0);
-        setDnsInput("");
-      } catch (e) {
-        pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
-        setDnsError(String(e));
-      }
+    enqueueConfigCommand(() => invoke<UiState>("add_custom_dns", { url: trimmed }), {
+      onSuccess: () => {
+        setDnsInput((cur) => (cur.trim() === trimmed ? "" : cur));
+      },
+      onError: (e) => setDnsError(String(e)),
     });
   };
 
   const removeDns = async (url: string) => {
     if (!isTauriEnv()) return;
-    pendingSavesRef.current += 1;
-    configQueueRef.current = configQueueRef.current.then(async () => {
-      try {
-        const next = await invoke<UiState>("remove_custom_dns", { url });
-        pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
-        syncState(next, pendingSavesRef.current === 0);
-      } catch (e) {
-        pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
-        showError(e);
-      }
-    });
+    enqueueConfigCommand(() => invoke<UiState>("remove_custom_dns", { url }));
   };
 
   const selectDns = async (url: string) => {
     if (!isTauriEnv()) return;
-    pendingSavesRef.current += 1;
-    configQueueRef.current = configQueueRef.current.then(async () => {
-      try {
-        const next = await invoke<UiState>("select_best_dns", { url });
-        pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
-        syncState(next, pendingSavesRef.current === 0);
-      } catch (e) {
-        pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
-        showError(e);
-      }
-    });
+    enqueueConfigCommand(() => invoke<UiState>("select_best_dns", { url }));
   };
 
   const clearLogs = async () => {
@@ -943,8 +922,8 @@ function App() {
       setCopied(true);
       if (copiedTimerRef.current) window.clearTimeout(copiedTimerRef.current);
       copiedTimerRef.current = window.setTimeout(() => setCopied(false), 1300);
-    } catch {
-      // ignore
+    } catch (e) {
+      showError(e);
     }
   };
 
@@ -968,15 +947,16 @@ function App() {
         `Codex: running=${state.codex_running}, lastResp=${state.codex_last_response_ms ?? "-"}ms`,
         `Health: ${state.health.summary} (dnscache=${state.health.dnscache_ok}, port53=${state.health.port53_ok}, gpo_nrpt=${state.health.gpo_nrpt_warning}, zapret=${Boolean(state.health.zapret_warning)}, stale_env=${state.health.stale_env_proxy ?? "none"})`,
         ...(state.health.issues.length > 0 ? [`Issues: ${state.health.issues.join(" | ")}`] : []),
+        // Backend stores logs newest-first (insert(0, ...)), so slice(0, 35) captures the 35 newest entries.
         `--- Last ${Math.min(35, state.logs.length)} logs ---`,
-        ...state.logs.slice(-35).map(redactCreds),
+        ...state.logs.slice(0, 35).map(redactCreds),
       ];
       await navigator.clipboard.writeText(lines.join("\n"));
       setReportCopied(true);
       if (reportTimerRef.current) window.clearTimeout(reportTimerRef.current);
       reportTimerRef.current = window.setTimeout(() => setReportCopied(false), 1600);
-    } catch {
-      // ignore
+    } catch (e) {
+      showError(e);
     }
   };
 
@@ -992,6 +972,7 @@ function App() {
   const checkWebAi = async () => {
     if (probingWebAi || !isTauriEnv()) return;
     const gen = ++webAiProbeGenRef.current;
+    webAiProbingRef.current = true;
     setProbingWebAi(true);
     try {
       const list = await invoke<WebAiProbeItem[]>("check_web_ai_now");
@@ -1004,6 +985,7 @@ function App() {
     } catch (e) {
       if (webAiProbeGenRef.current === gen) showError(e);
     } finally {
+      webAiProbingRef.current = false;
       setProbingWebAi(false);
     }
   };
@@ -1710,8 +1692,17 @@ function App() {
                             disabled={updatingNow || state.updating_app}
                             title={t.updateTipShort(state.update_available.tag)}
                           >
-                            <IconDownload size={12} />
-                            <span>{t.updateTo(state.update_available.version)}</span>
+                            {updatingNow || state.updating_app ? (
+                              <>
+                                <IconSpinner size={12} className="spin" />
+                                <span>{t.updating}</span>
+                              </>
+                            ) : (
+                              <>
+                                <IconDownload size={12} />
+                                <span>{t.updateTo(state.update_available.version)}</span>
+                              </>
+                            )}
                           </button>
                         )}
 
@@ -1756,7 +1747,7 @@ function App() {
                           {vpnClean
                             ? t.directVpn
                             : state.codex_proxy_port
-                            ? `127.0.0.1:${state.codex_proxy_port} (selective)`
+                            ? `127.0.0.1:${state.codex_proxy_port} ${t.selectiveTag}`
                             : t.waiting}
                         </span>
                       </div>
@@ -2333,7 +2324,10 @@ function App() {
                     <button
                       type="button"
                       className="btnJump"
-                      onClick={() => setPage("antigravity")}
+                      onClick={() => {
+                        switchMode("antigravity");
+                        setPage("antigravity");
+                      }}
                     >
                       <span>{t.selectBtn}</span>
                       <IconArrowRight size={12} />

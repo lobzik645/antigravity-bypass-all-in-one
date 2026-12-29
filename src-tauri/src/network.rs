@@ -116,10 +116,6 @@ pub const OAUTH_SNI_FALLBACK_IPS: &[&str] = &[
     "179.254.186.80", // dagami US
 ];
 
-pub fn active_nrpt_domains() -> &'static [&'static str] {
-    TARGET_DOMAINS
-}
-
 /// Built-in pool of live-verified SNI proxy IPs (NL/DE/US + RU-entry foreign-egress tunnels) used as
 /// last-resort Direct SNI fallback when ALL DoH endpoints are blocked/throttled by ISP DPI.
 /// Every candidate is verified live with Google's region-eligibility check before selection!
@@ -148,61 +144,31 @@ fn is_strict_proxied_domain(qname: &str) -> bool {
 }
 
 /// Geo-sensitive AI domains that MUST be routed via a non-RU SNI proxy (never direct RU->Google),
-/// even if the upstream Smart DNS server forgot to add them to its DNS rewrite zone!
+/// derived directly from `TARGET_DOMAINS` minus non-geo Google utility/OAuth endpoints so lists never drift.
 fn is_ai_proxied_domain(qname: &str) -> bool {
     let clean = qname.trim_end_matches('.').to_lowercase();
-    matches!(
+    if matches!(
         clean.as_str(),
-        "daily-cloudcode-pa.googleapis.com"
-            | "cloudcode-pa.googleapis.com"
-            | "antigravity-pa.googleapis.com"
-            | "autopush-cloudcode-pa.googleapis.com"
-            | "daily-cloudcode-pa.sandbox.googleapis.com"
-            | "autopush-cloudcode-pa.sandbox.googleapis.com"
-            | "aicode.googleapis.com"
-            | "businessaicode.googleapis.com"
-            | "agentaicode.googleapis.com"
-            | "autopush-aicode.sandbox.googleapis.com"
-            | "generativelanguage.googleapis.com"
-            | "aiplatform.googleapis.com"
-            | "aisandbox-pa.googleapis.com"
-            | "antigravity.google"
-            | "antigravity.google.com"
-            | "aistudio.google.com"
-            | "gemini.google.com"
-            | "stitch.google.com"
-            | "flow.google.com"
-            | "notebook.google.com"
-            | "notebooklm.google.com"
-            | "notebooklm.google"
-            | "geminiweb-pa.clients6.google.com"
-            | "alkalimakersuite-pa.clients6.google.com"
-            | "alkalimakersuiteapplets.pa.googleapis.com"
-            | "content-push.googleapis.com"
-            | "contribution.usercontent.google.com"
-            | "chatgpt.com"
-            | "openai.com"
-            | "oaistatic.com"
-            | "oaiusercontent.com"
-            | "livekit.cloud"
-            | "chatgpt.site"
-            | "chatgpt-team.site"
-            | "openai.org"
-            | "cursor.sh"
-            | "cursor.com"
-            | "openrouter.ai"
-    ) || clean.ends_with(".antigravity.google")
-        || clean.ends_with(".chatgpt.com")
-        || clean.ends_with(".openai.com")
-        || clean.ends_with(".oaistatic.com")
-        || clean.ends_with(".oaiusercontent.com")
-        || clean.ends_with(".livekit.cloud")
-        || clean.ends_with(".chatgpt.site")
-        || clean.ends_with(".chatgpt-team.site")
-        || clean.ends_with(".openai.org")
-        || clean.ends_with(".cursor.sh")
-        || clean.ends_with(".cursor.com")
-        || clean.ends_with(".openrouter.ai")
+        "jetski-webchannel.googleapis.com"
+            | "www.googleapis.com"
+            | "oauth2.googleapis.com"
+            | "speech.googleapis.com"
+    ) {
+        return false;
+    }
+    matches_domain_list(&clean, TARGET_DOMAINS)
+}
+
+/// Google-owned AI endpoints where broken split-IP Smart DNS providers (`sync.bezmezhau.com`, `cf.dns-ai.ru`)
+/// may return a separate broken/RU IP instead of `proxy_ip`.
+fn is_google_ai_domain(qname: &str) -> bool {
+    let clean = qname.trim_end_matches('.').to_lowercase();
+    is_ai_proxied_domain(&clean)
+        && (clean.ends_with(".googleapis.com")
+            || clean.ends_with(".google.com")
+            || clean.ends_with(".google")
+            || clean.ends_with(".clients6.google.com")
+            || clean.ends_with(".googleusercontent.com"))
 }
 
 /// Google OAuth / profile endpoints prone to ISP DPI TLS drops on direct Google IPs.
@@ -242,8 +208,10 @@ pub struct RelayProxyOverride {
 static NRPT_GUID_SEQ: AtomicU64 = AtomicU64::new(1);
 static RELAY_IP_CURSOR: AtomicUsize = AtomicUsize::new(0);
 static SHARED_PROBE_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static SHARED_COUNTRY_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 static SHARED_WEB_AI_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 static IP_COUNTRY_CACHE: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
+const IP_COUNTRY_CACHE_MAX: usize = 512;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -520,6 +488,7 @@ pub fn clean_stale_proxy() -> Vec<String> {
         }
     }
 
+    let mut wininet_changed = false;
     if let Ok(inet) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(
         r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
         KEY_READ | KEY_WRITE,
@@ -529,9 +498,13 @@ pub fn clean_stale_proxy() -> Vec<String> {
         if enabled == 1 && server.contains("53129") {
             let _ = inet.set_value("ProxyEnable", &0u32);
             fixed.push("Отключён WinProxy (53129)".into());
+            wininet_changed = true;
         }
     }
 
+    if wininet_changed {
+        crate::webproxy::notify_wininet_proxy_change();
+    }
     if !fixed.is_empty() {
         broadcast_env_change();
     }
@@ -872,7 +845,7 @@ pub fn apply_nrpt_rules(bind_ip: &str) -> Result<(), String> {
         }
     }
 
-    let domains = active_nrpt_domains();
+    let domains = TARGET_DOMAINS;
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -1581,8 +1554,28 @@ fn known_proxy_country(ip: &str) -> Option<&'static str> {
     }
 }
 
+fn shared_country_client() -> &'static reqwest::Client {
+    SHARED_COUNTRY_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+            .connect_timeout(Duration::from_millis(1400))
+            .timeout(Duration::from_millis(2000))
+            .build()
+            .unwrap_or_default()
+    })
+}
+
+async fn insert_ip_country_cache(cache: &RwLock<HashMap<String, String>>, ip: &str, cc: &str) {
+    let mut guard = cache.write().await;
+    if guard.len() >= IP_COUNTRY_CACHE_MAX {
+        guard.clear();
+    }
+    guard.insert(ip.to_string(), cc.to_string());
+}
+
 /// Fast cached IP -> ISO country lookup. Checks instant known-IP table FIRST (0ms, immune to ipinfo 429!),
-/// then falls back to `ipinfo.io/{ip}/country` and `api.country.is/{ip}`.
+/// then falls back to `ipinfo.io/{ip}/country` and `api.country.is/{ip}` using a shared pooled client.
 async fn lookup_ip_country(ip: &str) -> Option<String> {
     if let Some(known) = known_proxy_country(ip) {
         return Some(known.to_string());
@@ -1592,37 +1585,28 @@ async fn lookup_ip_country(ip: &str) -> Option<String> {
         return Some(cc);
     }
 
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
-        .connect_timeout(Duration::from_millis(1400))
-        .timeout(Duration::from_millis(2000))
-        .build()
-        .ok();
-
-    if let Some(cli) = client {
-        if let Ok(resp) = cli.get(format!("https://ipinfo.io/{}/country", ip)).send().await {
-            if resp.status().is_success() {
-                if let Ok(raw) = read_body_capped(resp, 4096).await {
-                    let cc = String::from_utf8_lossy(&raw).trim().to_ascii_uppercase();
-                    if cc.len() == 2 && cc.chars().all(|c| c.is_ascii_alphabetic()) {
-                        cache.write().await.insert(ip.to_string(), cc.clone());
-                        return Some(cc);
-                    }
+    let cli = shared_country_client();
+    if let Ok(resp) = cli.get(format!("https://ipinfo.io/{}/country", ip)).send().await {
+        if resp.status().is_success() {
+            if let Ok(raw) = read_body_capped(resp, 4096).await {
+                let cc = String::from_utf8_lossy(&raw).trim().to_ascii_uppercase();
+                if cc.len() == 2 && cc.chars().all(|c| c.is_ascii_alphabetic()) {
+                    insert_ip_country_cache(cache, ip, &cc).await;
+                    return Some(cc);
                 }
             }
         }
-        // Fallback when ipinfo.io rate-limits (HTTP 429) or times out
-        if let Ok(resp) = cli.get(format!("https://api.country.is/{}", ip)).send().await {
-            if resp.status().is_success() {
-                if let Ok(raw) = read_body_capped(resp, 16384).await {
-                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw) {
-                        if let Some(cc_raw) = val.get("country").and_then(|v| v.as_str()) {
-                            let cc = cc_raw.trim().to_ascii_uppercase();
-                            if cc.len() == 2 && cc.chars().all(|c| c.is_ascii_alphabetic()) {
-                                cache.write().await.insert(ip.to_string(), cc.clone());
-                                return Some(cc);
-                            }
+    }
+    // Fallback when ipinfo.io rate-limits (HTTP 429) or times out
+    if let Ok(resp) = cli.get(format!("https://api.country.is/{}", ip)).send().await {
+        if resp.status().is_success() {
+            if let Ok(raw) = read_body_capped(resp, 16384).await {
+                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw) {
+                    if let Some(cc_raw) = val.get("country").and_then(|v| v.as_str()) {
+                        let cc = cc_raw.trim().to_ascii_uppercase();
+                        if cc.len() == 2 && cc.chars().all(|c| c.is_ascii_alphabetic()) {
+                            insert_ip_country_cache(cache, ip, &cc).await;
+                            return Some(cc);
                         }
                     }
                 }
@@ -1634,9 +1618,8 @@ async fn lookup_ip_country(ip: &str) -> Option<String> {
 
 /// Checks AI domain coverage (`cloudcode-pa` + `aicode`).
 /// Returns `(ai_full_coverage, needs_local_sni_ai_rewrite)`:
-/// If upstream DoH returns direct Google IPs for `aicode`/`cloudcode-pa` (like `dns.wlrus.cfd` or `5u35p8m9i7`),
-/// we probe `proxy_ip` directly with SNI `aicode.googleapis.com` — if the SNI proxy accepts it, our local
-/// relay will transparently rewrite direct Google IPs to `proxy_ip`, achieving 100% full AI coverage!
+/// - Returns `(true, false)` when upstream DoH itself returns working non-Google IPs (preserving DoH failover & multi-IP routing).
+/// - Returns `(true, true)` ONLY when upstream DoH omitted or returned broken/direct-Google IPs, and `proxy_ip` handles both.
 async fn verify_ai_coverage_via_doh(
     url: &str,
     bootstrap_ip: Option<&str>,
@@ -1662,9 +1645,6 @@ async fn verify_ai_coverage_via_doh(
     let daily_ip = first_proxied_ip(r_daily);
     let aicode_ip = first_proxied_ip(r_aicode);
 
-    // Verify that the ACTUAL IPs returned by DoH for `daily-cloudcode-pa` and `aicode` actually work over HTTPS
-    // (providers like sync.bezmezhau.com can return a healthy IP for generativelanguage while splitting
-    // daily-cloudcode-pa / aicode onto dead or RU-rejected IPs!).
     if let (Some(dip), Some(aip)) = (daily_ip.as_deref(), aicode_ip.as_deref()) {
         let same_as_main = dip == proxy_ip && aip == proxy_ip;
         let (daily_ok, aicode_ok) = tokio::join!(
@@ -1672,11 +1652,15 @@ async fn verify_ai_coverage_via_doh(
             probe_sni_on_ip(aip, "aicode.googleapis.com", "/v1alpha:fetchConfig", true)
         );
         if daily_ok.is_some() && aicode_ok.is_some() {
-            return (true, same_as_main);
+            return (true, false);
+        }
+        // Avoid repeating the exact same two probes against `proxy_ip` if both already targeted `proxy_ip`.
+        if same_as_main {
+            return (false, false);
         }
     }
     // Upstream DoH omitted or returned broken/direct-Google IPs for daily-cloudcode-pa / aicode ->
-    // test our verified `proxy_ip` directly for BOTH and rewrite all AI domains to `proxy_ip`!
+    // test our verified `proxy_ip` directly for BOTH and rewrite broken/direct Google AI responses to `proxy_ip`.
     let (p_daily, p_aicode) = tokio::join!(
         probe_sni_on_ip(proxy_ip, "daily-cloudcode-pa.googleapis.com", "/", false),
         probe_sni_on_ip(proxy_ip, "aicode.googleapis.com", "/v1alpha:fetchConfig", true)
@@ -1815,6 +1799,116 @@ async fn check_google_geo_via_ip(ip_str: &str) -> GoogleGeoCheck {
     }
 }
 
+fn make_failed_probe(
+    url: String,
+    host: String,
+    ip: Option<String>,
+    reason: String,
+    bootstrap_ip: Option<String>,
+    http1_only: bool,
+) -> DnsProbeItem {
+    DnsProbeItem {
+        url,
+        host,
+        ok: false,
+        latency_ms: None,
+        ip,
+        reason,
+        bootstrap_ip,
+        proxy_country: None,
+        ttfb_verified: false,
+        oauth_ok: false,
+        oauth_proxied: false,
+        ai_full_coverage: false,
+        proxy_geo_risky: false,
+        sni_ai_rewrite: false,
+        sni_oauth_rewrite: false,
+        http1_only,
+    }
+}
+
+/// Shared Stage-2 verification (TTFB + OAuth + AI coverage + country + live Google geo check)
+/// used by both `probe_single_doh` and `benchmark_all_doh`.
+async fn run_stage2_verification(
+    url: &str,
+    bootstrap_ip: Option<&str>,
+    ip: &str,
+    http1_only: bool,
+) -> (Option<u64>, (bool, bool, bool), (bool, bool), Option<String>, GoogleGeoCheck) {
+    tokio::join!(
+        measure_api_ttfb(ip),
+        verify_oauth_via_doh(url, bootstrap_ip, ip, http1_only),
+        verify_ai_coverage_via_doh(url, bootstrap_ip, ip, http1_only),
+        lookup_ip_country(ip),
+        check_google_geo_via_ip(ip)
+    )
+}
+
+fn apply_stage2_result(
+    item: &mut DnsProbeItem,
+    ttfb_opt: Option<u64>,
+    (oauth_ok, oauth_proxied, sni_oauth_rewrite): (bool, bool, bool),
+    (ai_full_coverage, sni_ai_rewrite): (bool, bool),
+    proxy_country: Option<String>,
+    geo_check: GoogleGeoCheck,
+) {
+    item.proxy_country = proxy_country;
+    if geo_check == GoogleGeoCheck::GeoBlocked {
+        item.ok = false;
+        item.ttfb_verified = false;
+        item.oauth_ok = false;
+        item.oauth_proxied = false;
+        item.ai_full_coverage = false;
+        item.proxy_geo_risky = true;
+        item.sni_ai_rewrite = false;
+        item.sni_oauth_rewrite = false;
+        item.latency_ms = None;
+        item.reason = "HTTP 400 (регион Google)".into();
+        return;
+    }
+    let geo_risky = match geo_check {
+        GoogleGeoCheck::Allowed => false,
+        GoogleGeoCheck::GeoBlocked => true,
+        GoogleGeoCheck::Unknown => item
+            .proxy_country
+            .as_deref()
+            .map(is_geo_blocked_country)
+            .unwrap_or(false),
+    };
+    item.proxy_geo_risky = geo_risky;
+    match ttfb_opt {
+        Some(ttfb_ms) => {
+            item.ok = true;
+            item.ttfb_verified = true;
+            item.oauth_ok = oauth_ok;
+            item.oauth_proxied = oauth_proxied;
+            item.ai_full_coverage = ai_full_coverage;
+            item.sni_ai_rewrite = sni_ai_rewrite;
+            item.sni_oauth_rewrite = sni_oauth_rewrite;
+            item.latency_ms = Some(ttfb_ms);
+            item.reason = format_verified_reason(
+                ttfb_ms,
+                item.proxy_country.as_deref(),
+                geo_risky,
+                ai_full_coverage,
+                oauth_proxied,
+                sni_ai_rewrite || sni_oauth_rewrite,
+            );
+        }
+        None => {
+            item.ok = false;
+            item.ttfb_verified = false;
+            item.oauth_ok = false;
+            item.oauth_proxied = false;
+            item.ai_full_coverage = false;
+            item.sni_ai_rewrite = false;
+            item.sni_oauth_rewrite = false;
+            item.latency_ms = None;
+            item.reason = "Прокси не отвечает по HTTPS (TLS)".into();
+        }
+    }
+}
+
 pub async fn probe_single_doh(
     client: reqwest::Client,
     url: String,
@@ -1912,26 +2006,7 @@ pub async fn probe_single_doh(
 
     let bytes = match bytes_res {
         Ok(b) => b,
-        Err(reason) => {
-            return DnsProbeItem {
-                url,
-                host: display_host,
-                ok: false,
-                latency_ms: None,
-                ip: None,
-                reason,
-                bootstrap_ip: None,
-                proxy_country: None,
-                ttfb_verified: false,
-                oauth_ok: false,
-                oauth_proxied: false,
-                ai_full_coverage: false,
-                proxy_geo_risky: false,
-                sni_ai_rewrite: false,
-                sni_oauth_rewrite: false,
-                http1_only: false,
-            };
-        }
+        Err(reason) => return make_failed_probe(url, display_host, None, reason, None, false),
     };
 
     let ips = parse_a_records(&bytes);
@@ -1943,50 +2018,18 @@ pub async fn probe_single_doh(
             5 => "DNS REFUSED".into(),
             _ => "Нет A-записи".into(),
         };
-        return DnsProbeItem {
-            url,
-            host: display_host,
-            ok: false,
-            latency_ms: None,
-            ip: None,
-            reason,
-            bootstrap_ip: used_bootstrap,
-            proxy_country: None,
-            ttfb_verified: false,
-            oauth_ok: false,
-            oauth_proxied: false,
-            ai_full_coverage: false,
-            proxy_geo_risky: false,
-            sni_ai_rewrite: false,
-            sni_oauth_rewrite: false,
-            http1_only: used_http1,
-        };
+        return make_failed_probe(url, display_host, None, reason, used_bootstrap, used_http1);
     }
 
-    if ips.iter().any(|ip| is_invalid_proxy_ip(ip)) {
-        let bad_ip = ips
-            .iter()
-            .find(|ip| is_invalid_proxy_ip(ip))
-            .cloned()
-            .unwrap_or_default();
-        return DnsProbeItem {
+    if let Some(bad_ip) = ips.iter().find(|ip| is_invalid_proxy_ip(ip)).cloned() {
+        return make_failed_probe(
             url,
-            host: display_host,
-            ok: false,
-            latency_ms: None,
-            ip: Some(bad_ip.clone()),
-            reason: format!("Заглушка ({})", bad_ip),
-            bootstrap_ip: used_bootstrap,
-            proxy_country: None,
-            ttfb_verified: false,
-            oauth_ok: false,
-            oauth_proxied: false,
-            ai_full_coverage: false,
-            proxy_geo_risky: false,
-            sni_ai_rewrite: false,
-            sni_oauth_rewrite: false,
-            http1_only: used_http1,
-        };
+            display_host,
+            Some(bad_ip.clone()),
+            format!("Заглушка ({})", bad_ip),
+            used_bootstrap,
+            used_http1,
+        );
     }
 
     let proxy_ips: Vec<String> = ips
@@ -1996,29 +2039,14 @@ pub async fn probe_single_doh(
         .collect();
     if proxy_ips.is_empty() {
         let first_ip = ips[0].clone();
-        let reason = if is_invalid_proxy_ip(&first_ip) {
-            format!("Заглушка ({})", first_ip)
-        } else {
-            format!("Прямой IP Google ({})", first_ip)
-        };
-        return DnsProbeItem {
+        return make_failed_probe(
             url,
-            host: display_host,
-            ok: false,
-            latency_ms: None,
-            ip: Some(first_ip),
-            reason,
-            bootstrap_ip: used_bootstrap,
-            proxy_country: None,
-            ttfb_verified: false,
-            oauth_ok: false,
-            oauth_proxied: false,
-            ai_full_coverage: false,
-            proxy_geo_risky: false,
-            sni_ai_rewrite: false,
-            sni_oauth_rewrite: false,
-            http1_only: used_http1,
-        };
+            display_host,
+            Some(first_ip.clone()),
+            format!("Прямой IP Google ({})", first_ip),
+            used_bootstrap,
+            used_http1,
+        );
     }
 
     // Parallel TCP:443 check across top 3 proxy IPs (2200ms cap) to avoid false timeouts on high-jitter links.
@@ -2044,117 +2072,22 @@ pub async fn probe_single_doh(
 
     let Some(ip) = working_ip else {
         let first_ip = proxy_ips[0].clone();
-        return DnsProbeItem {
+        return make_failed_probe(
             url,
-            host: display_host,
-            ok: false,
-            latency_ms: None,
-            ip: Some(first_ip.clone()),
-            reason: format!("Порт {}:443 недоступен", first_ip),
-            bootstrap_ip: used_bootstrap,
-            proxy_country: None,
-            ttfb_verified: false,
-            oauth_ok: false,
-            oauth_proxied: false,
-            ai_full_coverage: false,
-            proxy_geo_risky: false,
-            sni_ai_rewrite: false,
-            sni_oauth_rewrite: false,
-            http1_only: used_http1,
-        };
+            display_host,
+            Some(first_ip.clone()),
+            format!("Порт {}:443 недоступен", first_ip),
+            used_bootstrap,
+            used_http1,
+        );
     };
 
     if verify_https {
-        let (
-            ttfb_opt,
-            (oauth_ok, oauth_proxied, sni_oauth_rewrite),
-            (ai_full_coverage, sni_ai_rewrite),
-            proxy_country,
-            geo_check,
-        ) = tokio::join!(
-            measure_api_ttfb(&ip),
-            verify_oauth_via_doh(&url, used_bootstrap.as_deref(), &ip, used_http1),
-            verify_ai_coverage_via_doh(&url, used_bootstrap.as_deref(), &ip, used_http1),
-            lookup_ip_country(&ip),
-            check_google_geo_via_ip(&ip)
-        );
-        if geo_check == GoogleGeoCheck::GeoBlocked {
-            return DnsProbeItem {
-                url,
-                host: display_host,
-                ok: false,
-                latency_ms: None,
-                ip: Some(ip),
-                reason: "HTTP 400 (регион Google)".into(),
-                bootstrap_ip: used_bootstrap,
-                proxy_country,
-                ttfb_verified: false,
-                oauth_ok: false,
-                oauth_proxied: false,
-                ai_full_coverage: false,
-                proxy_geo_risky: true,
-                sni_ai_rewrite: false,
-                sni_oauth_rewrite: false,
-                http1_only: used_http1,
-            };
-        }
-        // If Google's live geo check explicitly confirmed ALLOWED, even a RU-entry tunnel (luma/webshiftvpn/tamaev) is NOT geo-risky!
-        let proxy_geo_risky = match geo_check {
-            GoogleGeoCheck::Allowed => false,
-            GoogleGeoCheck::GeoBlocked => true,
-            GoogleGeoCheck::Unknown => proxy_country
-                .as_deref()
-                .map(is_geo_blocked_country)
-                .unwrap_or(false),
-        };
-        return match ttfb_opt {
-            Some(ttfb_ms) => {
-                let tag = format_verified_reason(
-                    ttfb_ms,
-                    proxy_country.as_deref(),
-                    proxy_geo_risky,
-                    ai_full_coverage,
-                    oauth_proxied,
-                    sni_ai_rewrite || sni_oauth_rewrite,
-                );
-                DnsProbeItem {
-                    url,
-                    host: display_host,
-                    ok: true,
-                    latency_ms: Some(ttfb_ms),
-                    ip: Some(ip),
-                    reason: tag,
-                    bootstrap_ip: used_bootstrap,
-                    proxy_country,
-                    ttfb_verified: true,
-                    oauth_ok,
-                    oauth_proxied,
-                    ai_full_coverage,
-                    proxy_geo_risky,
-                    sni_ai_rewrite,
-                    sni_oauth_rewrite,
-                    http1_only: used_http1,
-                }
-            }
-            None => DnsProbeItem {
-                url,
-                host: display_host,
-                ok: false,
-                latency_ms: None,
-                ip: Some(ip),
-                reason: "Прокси не отвечает по HTTPS (TLS)".into(),
-                bootstrap_ip: used_bootstrap,
-                proxy_country,
-                ttfb_verified: false,
-                oauth_ok: false,
-                oauth_proxied: false,
-                ai_full_coverage: false,
-                proxy_geo_risky,
-                sni_ai_rewrite: false,
-                sni_oauth_rewrite: false,
-                http1_only: used_http1,
-            },
-        };
+        let (ttfb_opt, oauth, ai_cov, proxy_country, geo_check) =
+            run_stage2_verification(&url, used_bootstrap.as_deref(), &ip, used_http1).await;
+        let mut item = make_failed_probe(url, display_host, Some(ip), String::new(), used_bootstrap, used_http1);
+        apply_stage2_result(&mut item, ttfb_opt, oauth, ai_cov, proxy_country, geo_check);
+        return item;
     }
 
     let ms = started.elapsed().as_millis() as u64;
@@ -2387,103 +2320,16 @@ pub async fn benchmark_all_doh(urls: Vec<String>, allow_bootstrap: bool) -> Vec<
             let sem = stage2_sem.clone();
             ttfb_set.spawn(async move {
                 let _permit = sem.acquire_owned().await.ok();
-                let (
-                    ttfb_opt,
-                    (oauth_ok, oauth_proxied, sni_oauth_rewrite),
-                    (ai_full_coverage, sni_ai_rewrite),
-                    proxy_country,
-                    geo_check,
-                ) = tokio::join!(
-                    measure_api_ttfb(&ip),
-                    verify_oauth_via_doh(&url, bip.as_deref(), &ip, h1),
-                    verify_ai_coverage_via_doh(&url, bip.as_deref(), &ip, h1),
-                    lookup_ip_country(&ip),
-                    check_google_geo_via_ip(&ip)
-                );
-                (
-                    idx,
-                    ttfb_opt,
-                    oauth_ok,
-                    oauth_proxied,
-                    sni_oauth_rewrite,
-                    ai_full_coverage,
-                    sni_ai_rewrite,
-                    proxy_country,
-                    geo_check,
-                )
+                let res = run_stage2_verification(&url, bip.as_deref(), &ip, h1).await;
+                (idx, res)
             });
         }
         while let Some(res) = ttfb_set.join_next().await {
-            let Ok((
-                idx,
-                ttfb_opt,
-                oauth_ok,
-                oauth_proxied,
-                sni_oauth_rewrite,
-                ai_full_coverage,
-                sni_ai_rewrite,
-                proxy_country,
-                geo_check,
-            )) = res
-            else {
+            let Ok((idx, (ttfb_opt, oauth, ai_cov, proxy_country, geo_check))) = res else {
                 continue;
             };
             if let Some(item) = results.get_mut(idx) {
-                item.proxy_country = proxy_country;
-                if geo_check == GoogleGeoCheck::GeoBlocked {
-                    item.ok = false;
-                    item.ttfb_verified = false;
-                    item.oauth_ok = false;
-                    item.oauth_proxied = false;
-                    item.ai_full_coverage = false;
-                    item.proxy_geo_risky = true;
-                    item.sni_ai_rewrite = false;
-                    item.sni_oauth_rewrite = false;
-                    item.latency_ms = None;
-                    item.reason = "HTTP 400 (регион Google)".into();
-                    continue;
-                }
-                let geo_risky = match geo_check {
-                    GoogleGeoCheck::Allowed => false,
-                    GoogleGeoCheck::GeoBlocked => true,
-                    GoogleGeoCheck::Unknown => item
-                        .proxy_country
-                        .as_deref()
-                        .map(is_geo_blocked_country)
-                        .unwrap_or(false),
-                };
-                item.proxy_geo_risky = geo_risky;
-                match ttfb_opt {
-                    Some(ttfb_ms) => {
-                        item.ok = true;
-                        item.ttfb_verified = true;
-                        item.oauth_ok = oauth_ok;
-                        item.oauth_proxied = oauth_proxied;
-                        item.ai_full_coverage = ai_full_coverage;
-                        item.sni_ai_rewrite = sni_ai_rewrite;
-                        item.sni_oauth_rewrite = sni_oauth_rewrite;
-                        item.latency_ms = Some(ttfb_ms);
-                        item.reason = format_verified_reason(
-                            ttfb_ms,
-                            item.proxy_country.as_deref(),
-                            geo_risky,
-                            ai_full_coverage,
-                            oauth_proxied,
-                            sni_ai_rewrite || sni_oauth_rewrite,
-                        );
-                    }
-                    None => {
-                        item.ok = false;
-                        item.ttfb_verified = false;
-                        item.oauth_ok = false;
-                        item.oauth_proxied = false;
-                        item.ai_full_coverage = false;
-                        item.sni_ai_rewrite = false;
-                        item.sni_oauth_rewrite = false;
-                        item.latency_ms = None;
-                        item.reason = "Прокси не отвечает по HTTPS (TLS)".into();
-                    }
-                }
+                apply_stage2_result(item, ttfb_opt, oauth, ai_cov, proxy_country, geo_check);
             }
         }
 
@@ -2510,6 +2356,7 @@ fn shared_probe_client() -> &'static reqwest::Client {
     SHARED_PROBE_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .no_proxy()
+            .pool_max_idle_per_host(0)
             .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
             .connect_timeout(Duration::from_millis(2600))
             .timeout(Duration::from_secs(4))
@@ -2520,27 +2367,18 @@ fn shared_probe_client() -> &'static reqwest::Client {
 
 pub async fn check_external_geo() -> Option<(String, String)> {
     let client = shared_probe_client();
-    if let Ok(resp) = client.get("https://ipinfo.io/json").send().await {
-        if resp.status().is_success() {
-            if let Ok(val) = resp.json::<serde_json::Value>().await {
-                if let (Some(ip), Some(cc)) = (
-                    val.get("ip").and_then(|v| v.as_str()),
-                    val.get("country").and_then(|v| v.as_str()),
-                ) {
-                    return Some((ip.to_string(), cc.to_string()));
-                }
-            }
-        }
-    }
-    // Fallback when ipinfo.io rate-limits a shared VPN exit IP (HTTP 429).
-    if let Ok(resp) = client.get("https://api.country.is/").send().await {
-        if resp.status().is_success() {
-            if let Ok(val) = resp.json::<serde_json::Value>().await {
-                if let (Some(ip), Some(cc)) = (
-                    val.get("ip").and_then(|v| v.as_str()),
-                    val.get("country").and_then(|v| v.as_str()),
-                ) {
-                    return Some((ip.to_string(), cc.to_string()));
+    for url in ["https://ipinfo.io/json", "https://api.country.is/"] {
+        if let Ok(resp) = client.get(url).send().await {
+            if resp.status().is_success() {
+                if let Ok(raw) = read_body_capped(resp, 32768).await {
+                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw) {
+                        if let (Some(ip), Some(cc)) = (
+                            val.get("ip").and_then(|v| v.as_str()),
+                            val.get("country").and_then(|v| v.as_str()),
+                        ) {
+                            return Some((ip.to_string(), cc.to_string()));
+                        }
+                    }
                 }
             }
         }
@@ -2569,23 +2407,14 @@ pub async fn has_basic_internet() -> bool {
 }
 
 pub async fn probe_antigravity_endpoint() -> Option<u64> {
-    probe_antigravity_endpoint_via(None).await
-}
-
-pub async fn probe_antigravity_endpoint_via(proxy_port: Option<u16>) -> Option<u64> {
-    // Use a fresh non-pooled probe so newly switched NRPT or local WARP proxy is honored immediately.
-    let mut builder = reqwest::Client::builder()
+    let client = reqwest::Client::builder()
+        .no_proxy()
         .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
         .connect_timeout(Duration::from_millis(2800))
         .timeout(Duration::from_secs(4))
-        .pool_max_idle_per_host(0);
-    builder = if let Some(port) = proxy_port {
-        let proxy = reqwest::Proxy::https(format!("http://127.0.0.1:{}", port)).ok()?;
-        builder.proxy(proxy).http1_only()
-    } else {
-        builder.no_proxy()
-    };
-    let client = builder.build().ok()?;
+        .pool_max_idle_per_host(0)
+        .build()
+        .ok()?;
     let started = Instant::now();
     let res = client.get(format!("https://{}/", TEST_DOMAIN)).send().await.ok()?;
     let code = res.status().as_u16();
@@ -2629,22 +2458,14 @@ pub async fn probe_codex_endpoint(proxy_port: Option<u16>) -> Option<u64> {
 
 /// Verifies that TLS handshake to `https://www.googleapis.com/oauth2/v2/userinfo` succeeds (HTTP 401/200).
 pub async fn probe_oauth_tls() -> Option<u64> {
-    probe_oauth_tls_via(None).await
-}
-
-pub async fn probe_oauth_tls_via(proxy_port: Option<u16>) -> Option<u64> {
-    let mut builder = reqwest::Client::builder()
+    let client = reqwest::Client::builder()
+        .no_proxy()
         .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
         .connect_timeout(Duration::from_millis(2800))
         .timeout(Duration::from_secs(4))
-        .pool_max_idle_per_host(0);
-    builder = if let Some(port) = proxy_port {
-        let proxy = reqwest::Proxy::https(format!("http://127.0.0.1:{}", port)).ok()?;
-        builder.proxy(proxy).http1_only()
-    } else {
-        builder.no_proxy()
-    };
-    let client = builder.build().ok()?;
+        .pool_max_idle_per_host(0)
+        .build()
+        .ok()?;
     let started = Instant::now();
     let res = client.get(OAUTH_TEST_URL).send().await.ok()?;
     let code = res.status().as_u16();
@@ -2873,41 +2694,8 @@ async fn fetch_doh_upstream(
     q_end: usize,
     proxy_override: &RelayProxyOverride,
 ) -> Option<Vec<u8>> {
-    // Dedicated split-proxy routing (0ms local synthetic A-record):
-    if qtype == 1 && is_oauth_proxied_domain(qname) {
-        if let Some(oip) = proxy_override.oauth_proxy_ip {
-            return Some(build_synthetic_a_response(
-                raw_req,
-                q_end,
-                oip,
-                DNS_RESPONSE_CLIENT_TTL_SECS,
-            ));
-        }
-    }
-    if qtype == 1 && proxy_override.rewrite_ai_direct && is_ai_proxied_domain(qname) {
-        if let Some(ip) = proxy_override.proxy_ip {
-            return Some(build_synthetic_a_response(
-                raw_req,
-                q_end,
-                ip,
-                DNS_RESPONSE_CLIENT_TTL_SECS,
-            ));
-        }
-    }
-    if proxy_override.direct_sni_only {
-        if qtype == 1 && is_target_domain(qname) {
-            if let Some(ip) = proxy_override.proxy_ip {
-                return Some(build_synthetic_a_response(
-                    raw_req,
-                    q_end,
-                    ip,
-                    DNS_RESPONSE_CLIENT_TTL_SECS,
-                ));
-            }
-        }
-        return None;
-    }
-
+    // Always query upstream DoH first so failover detection (`record_doh_failure`) & multi-IP routing
+    // (OpenAI/Cursor/LiveKit) keep working; only rewrite broken/direct-Google answers when configured.
     let mut doh_body = raw_req.to_vec();
     if doh_body.len() >= 2 {
         doh_body[0] = 0;
@@ -2926,22 +2714,25 @@ async fn fetch_doh_upstream(
                 return None;
             }
             let all_direct_google = ips.iter().all(|ip| is_google_direct_ip(ip));
-            if all_direct_google {
-                if let Some(proxy_ip) = proxy_override.proxy_ip {
-                    let should_rewrite = (proxy_override.rewrite_ai_direct && is_ai_proxied_domain(qname))
-                        || (proxy_override.rewrite_oauth_direct && is_oauth_proxied_domain(qname));
-                    if should_rewrite {
-                        return Some(build_synthetic_a_response(
-                            raw_req,
-                            q_end,
-                            proxy_ip,
-                            DNS_RESPONSE_CLIENT_TTL_SECS,
-                        ));
-                    }
+            // When `rewrite_ai_direct` is enabled (upstream Smart DNS splits Google AI domains onto broken/RU IPs),
+            // pin Google AI domains to verified `proxy_ip` while keeping non-Google domains on upstream DoH.
+            if let Some(proxy_ip) = proxy_override.proxy_ip {
+                let rewrite_split_google_ai =
+                    proxy_override.rewrite_ai_direct && is_google_ai_domain(qname);
+                let rewrite_direct = all_direct_google
+                    && ((proxy_override.rewrite_ai_direct && is_ai_proxied_domain(qname))
+                        || (proxy_override.rewrite_oauth_direct && is_oauth_proxied_domain(qname)));
+                if rewrite_split_google_ai || rewrite_direct {
+                    return Some(build_synthetic_a_response(
+                        raw_req,
+                        q_end,
+                        proxy_ip,
+                        DNS_RESPONSE_CLIENT_TTL_SECS,
+                    ));
                 }
-                if is_strict_proxied_domain(qname) {
-                    return None;
-                }
+            }
+            if all_direct_google && is_strict_proxied_domain(qname) {
+                return None;
             }
         }
     }
@@ -3037,6 +2828,7 @@ fn spawn_prewarm_cache(
             return;
         }
         let mut seen: HashSet<String> = HOT_PREWARM_DOMAINS.iter().map(|s| s.to_string()).collect();
+        let prewarm_sem = Arc::new(Semaphore::new(6));
         let mut set = JoinSet::new();
         for &dom in TARGET_DOMAINS {
             let clean = dom.trim_start_matches('.').to_lowercase();
@@ -3050,7 +2842,11 @@ fn spawn_prewarm_cache(
             let up = upstream.clone();
             let cache_c = cache.clone();
             let ov_c = proxy_override.clone();
+            let sem_c = prewarm_sem.clone();
             set.spawn(async move {
+                let Ok(_permit) = sem_c.acquire_owned().await else {
+                    return;
+                };
                 let query = build_a_query(&clean);
                 let q_len = query.len();
                 if let Some(resp) = fetch_doh_upstream(&c, &up, &query, &clean, 1, q_len, &ov_c).await {

@@ -1,6 +1,6 @@
 [package]
 name = "luna-patcher"
-version = "6.4.1"
+version = "6.4.2"
 edition = "2021"
 
 [[bin]]
